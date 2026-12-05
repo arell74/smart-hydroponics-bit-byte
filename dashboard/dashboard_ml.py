@@ -1,0 +1,1426 @@
+"""
+dashboard_ml.py
+Dashboard Streamlit untuk Smart Hydroponics AIoT (ML Edition) dengan tata letak
+modern agritech (hero isometrik, kartu indikator glassmorphic, grafik tren,
+tabel terfilter, form interaktif, dan export data multi-pengguna).
+
+Pemakaian:
+    pip install -r requirements.txt
+    streamlit run dashboard/dashboard_ml.py
+"""
+import base64
+import html
+import json
+import random
+import threading
+import time
+import uuid
+from collections import deque
+from datetime import datetime
+from pathlib import Path
+
+import pandas as pd
+import paho.mqtt.client as mqtt
+import plotly.express as px
+import plotly.graph_objects as go
+import streamlit as st
+
+try:
+    import joblib
+except ImportError:
+    joblib = None
+
+st.set_page_config(
+    page_title="Smart Hydroponics ML · Selada",
+    page_icon="🌱",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
+
+FITUR = [
+    dict(k="suhu", n="Suhu Udara", u="°C", d=1),
+    dict(k="hum", n="Kelembapan", u="%", d=0),
+    dict(k="jarak", n="Jarak Air", u="cm", d=0),
+    dict(k="ph", n="pH Larutan", u="", d=2),
+    dict(k="ppm", n="Nutrisi (PPM)", u="ppm", d=0),
+]
+FITUR_KEYS = [f["k"] for f in FITUR]
+
+AKTUATOR = [
+    dict(k="kipas", n="Kipas"),
+    dict(k="pompa", n="Pompa Sirkulasi"),
+    dict(k="buzzer", n="Buzzer"),
+    dict(k="dosing", n="Dosing Nutrisi"),
+]
+
+WARNA_LABEL = {"Normal": "green", "Waspada": "orange", "Kritis": "red"}
+HEX_LABEL = {"Normal": "#12944E", "Waspada": "#EA580C", "Kritis": "#DC2626"}
+BG_LABEL = {"Normal": "#DCFCE7", "Waspada": "#FFEDD5", "Kritis": "#FEE2E2"}
+URUTAN_STATUS = {"Normal": 0, "Waspada": 1, "Kritis": 2}
+
+PPM_BATAS_DOSING = 560
+JARAK_AIR_KRITIS = 200
+MAX_DOSES_PER_HOUR = 6
+
+BASE_DIR = Path(__file__).resolve().parent
+ROOT_DIR = BASE_DIR.parent
+HERO_IMAGE_PATH = BASE_DIR / "assets" / "hero_hydroponics.jpg"
+DEFAULT_MODEL_PATHS = [
+    BASE_DIR / "model_hidroponik.pkl",
+    ROOT_DIR / "ml" / "model_hidroponik.pkl",
+    Path("model_hidroponik.pkl"),
+]
+
+
+class State:
+    """Menyimpan state telemetry & prediksi MQTT secara thread-safe."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.hist = deque(maxlen=1500)
+        self.last = None
+        self.last_ts = 0.0
+        self.pred = None
+        self.mqtt_ok = False
+        self.dosing_count = 0
+
+
+def init_session_state():
+    """Inisialisasi seluruh kunci session_state per pengguna."""
+    defaults = {
+        "mqtt_host": "broker.hivemq.com",
+        "mqtt_port": 1883,
+        "mqtt_dev": "bitbyte_ml_uniku",
+        "sim_hist": deque(maxlen=500),
+        "sim_dosing_count": 0,
+        "sim_last_pred": None,
+        "manual_preds": [],
+        "filter_labels": ["Normal", "Waspada", "Kritis", "Belum diprediksi"],
+        "table_limit": 100,
+        "catatan_sesi": "",
+        "trend_metric": "Semua (Normalisasi)",
+        "trend_minutes": 15,
+        "active_menu": "monitoring",
+    }
+    for key, val in defaults.items():
+        if key not in st.session_state:
+            st.session_state[key] = val
+
+
+@st.cache_data
+def load_hero_base64(path_str):
+    """Membaca gambar hero menjadi data URI base64 agar rendering aman di HTML."""
+    p = Path(path_str)
+    if not p.exists():
+        return ""
+    raw = p.read_bytes()
+    b64 = base64.b64encode(raw).decode("ascii")
+    return f"data:image/jpeg;base64,{b64}"
+
+
+def render_html(markup):
+    """Membersihkan indentasi agar Markdown tidak salah mengira HTML sebagai blok kode."""
+    cleaned = "\n".join(line.lstrip() for line in markup.splitlines())
+    st.markdown(cleaned, unsafe_allow_html=True)
+
+
+def inject_custom_css():
+    """Menyuntikkan gaya botanical pastel, kartu glassmorphic, dan pill UI."""
+    render_html("""
+    <style>
+    .stApp {
+        background: linear-gradient(145deg, #E8F4E2 0%, #D9ECD0 48%, #EEF7E9 100%);
+        color: #142419;
+    }
+    [data-testid="stHeader"] {
+        background: transparent !important;
+    }
+    .block-container,
+    [data-testid="stMainBlockContainer"] {
+        padding-top: 2.5rem !important;
+        padding-bottom: 2.5rem !important;
+        max-width: 1320px;
+    }
+    /* Sidebar bergaya rail putih lembut */
+    [data-testid="stSidebar"] {
+        background: #F6FBF3;
+        border-right: 1px solid rgba(20, 36, 25, 0.08);
+    }
+    /* Tombol menu navigasi di sidebar */
+    [data-testid="stSidebar"] .stButton > button {
+        border-radius: 14px !important;
+        justify-content: flex-start !important;
+        padding: 0.6rem 0.9rem !important;
+        font-weight: 600 !important;
+        font-size: 0.9rem !important;
+        transition: all 0.18s ease !important;
+    }
+    [data-testid="stSidebar"] .stButton > button[kind="primary"] {
+        background: #E3F3E8 !important;
+        color: #12944E !important;
+        border: 1px solid rgba(18, 148, 78, 0.28) !important;
+        box-shadow: 0 3px 10px rgba(18, 148, 78, 0.10) !important;
+    }
+    [data-testid="stSidebar"] .stButton > button[kind="secondary"] {
+        background: transparent !important;
+        color: #465A4D !important;
+        border: 1px solid transparent !important;
+    }
+    [data-testid="stSidebar"] .stButton > button[kind="secondary"]:hover {
+        background: rgba(18, 148, 78, 0.07) !important;
+        color: #142419 !important;
+    }
+    [data-testid="stSidebar"] .stFormSubmitButton > button {
+        border-radius: 999px !important;
+    }
+    /* Kontainer putih / glassmorphic standar */
+    [data-testid="stVerticalBlockBorderWrapper"] {
+        background: rgba(255, 255, 255, 0.88);
+        border: 1px solid rgba(20, 36, 25, 0.07) !important;
+        border-radius: 20px !important;
+        box-shadow: 0 8px 24px rgba(20, 36, 25, 0.04);
+    }
+    /* Tombol pill */
+    .stDownloadButton > button, .stButton > button, .stFormSubmitButton > button {
+        border-radius: 999px !important;
+        font-weight: 600 !important;
+    }
+    /* Hero Banner dengan gambar isometrik + floating card */
+    .hero-shell {
+        position: relative;
+        border-radius: 26px;
+        overflow: hidden;
+        min-height: 295px;
+        padding: 26px 28px 22px 28px;
+        display: flex;
+        flex-direction: column;
+        justify-content: space-between;
+        background-color: #DDF0D4;
+        background-size: cover;
+        background-position: center right;
+        box-shadow: 0 14px 36px rgba(20, 36, 25, 0.08);
+        border: 1px solid rgba(255, 255, 255, 0.65);
+        margin-bottom: 14px;
+    }
+    .hero-top-row {
+        display: flex;
+        justify-content: space-between;
+        align-items: flex-start;
+        gap: 16px;
+        flex-wrap: wrap;
+    }
+    .hero-greeting {
+        max-width: 440px;
+        background: rgba(255, 255, 255, 0.62);
+        -webkit-backdrop-filter: blur(10px);
+        backdrop-filter: blur(10px);
+        padding: 14px 18px;
+        border-radius: 18px;
+        border: 1px solid rgba(255, 255, 255, 0.75);
+    }
+    .hero-greeting h2 {
+        margin: 0 0 4px 0;
+        font-size: 1.55rem;
+        font-weight: 750;
+        color: #142419;
+        line-height: 1.2;
+    }
+    .hero-greeting p {
+        margin: 0;
+        font-size: 0.9rem;
+        color: #465A4D;
+    }
+    .status-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 7px;
+        margin-top: 10px;
+        padding: 5px 12px;
+        border-radius: 999px;
+        font-size: 0.78rem;
+        font-weight: 600;
+        background: rgba(255, 255, 255, 0.92);
+        color: #1F3526;
+        border: 1px solid rgba(20, 36, 25, 0.08);
+    }
+    .dot {
+        width: 8px;
+        height: 8px;
+        border-radius: 50%;
+        display: inline-block;
+    }
+    .floating-unit-card {
+        min-width: 245px;
+        background: rgba(255, 255, 255, 0.84);
+        -webkit-backdrop-filter: blur(14px);
+        backdrop-filter: blur(14px);
+        border: 1px solid rgba(255, 255, 255, 0.92);
+        border-radius: 18px;
+        padding: 14px 18px;
+        box-shadow: 0 12px 28px rgba(20, 36, 25, 0.12);
+    }
+    .floating-unit-head {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        margin-bottom: 8px;
+    }
+    .floating-unit-title {
+        font-weight: 750;
+        font-size: 0.95rem;
+        color: #142419;
+    }
+    .pred-badge {
+        padding: 3px 10px;
+        border-radius: 999px;
+        font-size: 0.75rem;
+        font-weight: 700;
+    }
+    .floating-row {
+        display: flex;
+        justify-content: space-between;
+        font-size: 0.84rem;
+        padding: 3px 0;
+        color: #4A5D50;
+    }
+    .floating-row strong {
+        color: #142419;
+    }
+    /* Kartu KPI vertikal (3 kartu sensor utama) */
+    .kpi-grid-3 {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 12px;
+    }
+    .kpi-card {
+        background: rgba(255, 255, 255, 0.88);
+        -webkit-backdrop-filter: blur(12px);
+        backdrop-filter: blur(12px);
+        border: 1px solid rgba(255, 255, 255, 0.95);
+        border-radius: 20px;
+        padding: 16px;
+        box-shadow: 0 8px 22px rgba(20, 36, 25, 0.05);
+        height: 100%;
+    }
+    .icon-badge {
+        width: 34px;
+        height: 34px;
+        border-radius: 10px;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        font-size: 1rem;
+        margin-bottom: 12px;
+    }
+    .kpi-label {
+        font-size: 0.82rem;
+        color: #5C6B61;
+        font-weight: 600;
+        margin-bottom: 4px;
+    }
+    .kpi-value-row {
+        display: flex;
+        align-items: baseline;
+        gap: 8px;
+        flex-wrap: wrap;
+        margin-bottom: 6px;
+    }
+    .kpi-value {
+        font-size: 1.55rem;
+        font-weight: 750;
+        color: #142419;
+        line-height: 1.1;
+    }
+    .kpi-status {
+        font-size: 0.78rem;
+        font-weight: 650;
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+    }
+    .kpi-desc {
+        font-size: 0.78rem;
+        color: #67766C;
+        line-height: 1.35;
+    }
+    /* Kartu progress bar 2x2 di sisi kanan */
+    .prog-grid-2x2 {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 12px;
+        height: 100%;
+    }
+    .prog-card {
+        background: rgba(255, 255, 255, 0.9);
+        -webkit-backdrop-filter: blur(12px);
+        backdrop-filter: blur(12px);
+        border: 1px solid rgba(255, 255, 255, 0.95);
+        border-radius: 18px;
+        padding: 14px 16px;
+        box-shadow: 0 8px 22px rgba(20, 36, 25, 0.05);
+        display: flex;
+        flex-direction: column;
+        justify-content: space-between;
+    }
+    .prog-top {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        margin-bottom: 10px;
+    }
+    .prog-left {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+    }
+    .prog-left .icon-badge {
+        margin-bottom: 0;
+        flex-shrink: 0;
+    }
+    .prog-title {
+        font-size: 0.82rem;
+        font-weight: 650;
+        color: #26382C;
+        line-height: 1.25;
+    }
+    .prog-val {
+        font-size: 0.82rem;
+        font-weight: 700;
+        color: #142419;
+        text-align: right;
+        white-space: nowrap;
+    }
+    .prog-track {
+        width: 100%;
+        height: 7px;
+        border-radius: 999px;
+        background: #E8EFE5;
+        overflow: hidden;
+    }
+    .prog-fill {
+        height: 100%;
+        border-radius: 999px;
+        transition: width 0.35s ease;
+    }
+    .prog-sub {
+        font-size: 0.72rem;
+        color: #6B7B70;
+        margin-top: 6px;
+    }
+    /* Pill status aktuator */
+    .act-pills {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 8px;
+        margin-top: 6px;
+    }
+    .act-pill {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 7px 11px;
+        border-radius: 12px;
+        background: #F4F9F1;
+        border: 1px solid rgba(20, 36, 25, 0.06);
+        font-size: 0.8rem;
+        font-weight: 600;
+        color: #1D3023;
+    }
+    .act-on {
+        background: #DCFCE7;
+        border-color: rgba(18, 148, 78, 0.25);
+        color: #14532D;
+    }
+    @media (max-width: 900px) {
+        .kpi-grid-3 { grid-template-columns: 1fr; }
+        .prog-grid-2x2 { grid-template-columns: 1fr; }
+    }
+    </style>
+    """)
+
+
+def status_parameter(key, val):
+    """Mengembalikan status Normal/Waspada/Kritis per parameter sensor."""
+    if val is None or pd.isna(val):
+        return "-"
+    if key == "suhu":
+        return "Kritis" if val > 36 else ("Waspada" if val > 32 else "Normal")
+    if key == "hum":
+        return "Kritis" if val > 78 else ("Waspada" if val > 65 else "Normal")
+    if key == "jarak":
+        return "Kritis" if val >= 200 else ("Waspada" if val > 180 else "Normal")
+    if key == "ph":
+        if val < 5.3 or val > 6.7:
+            return "Kritis"
+        if val < 5.5 or val > 6.5:
+            return "Waspada"
+        return "Normal"
+    if key == "ppm":
+        if val < 450 or val > 950:
+            return "Kritis"
+        if val < 560 or val > 840:
+            return "Waspada"
+        return "Normal"
+    return "Normal"
+
+
+def deskripsi_sensor(key, status_p):
+    """Pesan ringkas yang mudah dipahami pengguna untuk setiap kartu sensor."""
+    if status_p == "Normal":
+        return {
+            "suhu": "Ideal untuk pertumbuhan selada daun.",
+            "hum": "Kelembapan ruang tanam stabil.",
+            "ph": "Penyerapan nutrisi akar optimal.",
+        }.get(key, "Kondisi parameter optimal.")
+    if status_p == "Waspada":
+        return {
+            "suhu": "Mulai hangat, pantau aktivasi kipas.",
+            "hum": "Kelembapan meningkat, jaga sirkulasi.",
+            "ph": "Sedikit bergeser dari rentang 5.5–6.5.",
+        }.get(key, "Perlu pemantauan berkala.")
+    return {
+        "suhu": "Terlalu panas! Kipas pendingin dipicu.",
+        "hum": "Terlalu lembap, risiko stres tanaman.",
+        "ph": "Di luar batas aman, perlu penyesuaian pH.",
+    }.get(key, "Kondisi kritis, butuh tindakan segera.")
+
+
+def tentukan_perintah(label, data):
+    """Rekomendasi status aktuator dari label prediksi (sama dengan predict_service.py)."""
+    if label == "Kritis":
+        kipas = 1
+        pompa = 1 if (data.get("jarak") or 0) >= 180 else 0
+        buzzer = 1
+    elif label == "Waspada":
+        kipas = 1 if (data.get("suhu") or 0) > 32 else 0
+        pompa = 1 if (data.get("jarak") or 0) > 180 else 0
+        buzzer = 0
+    else:
+        kipas, pompa, buzzer = 0, 0, 0
+    return kipas, pompa, buzzer
+
+
+def evaluasi_dosing_simulasi(ppm, jarak, allow_trigger=True):
+    """Evaluasi pengaman dosing nutrisi untuk mode simulasi / uji manual."""
+    if ppm is None:
+        return False, "ppm tidak terbaca"
+    if ppm >= PPM_BATAS_DOSING:
+        return False, "ppm sudah cukup"
+    if jarak is not None and jarak >= JARAK_AIR_KRITIS:
+        return False, "air tandon kritis rendah -- dosing ditunda"
+    if allow_trigger:
+        return True, "ok (siap dosing)"
+    return False, "cooldown (simulasi)"
+
+
+@st.cache_resource
+def load_local_model(path_str):
+    """Memuat model RandomForest dari file .pkl bila tersedia."""
+    if joblib is None or not path_str:
+        return None
+    p = Path(path_str)
+    if not p.exists():
+        return None
+    return joblib.load(p)
+
+
+def find_model_bundle(uploaded_file=None):
+    """Mencari model dari file unggahan atau lokasi default proyek."""
+    if uploaded_file is not None and joblib is not None:
+        try:
+            uploaded_file.seek(0)
+            return joblib.load(uploaded_file), f"Unggahan ({uploaded_file.name})"
+        except Exception as exc:
+            st.sidebar.error(f"Gagal membaca model unggahan: {exc}")
+    for path in DEFAULT_MODEL_PATHS:
+        if path.exists() and joblib is not None:
+            try:
+                return load_local_model(str(path)), f"Model lokal ({path.name})"
+            except Exception:
+                continue
+    return None, None
+
+
+def predict_with_bundle(sensor_data, bundle, source_name):
+    """Menjalankan prediksi AI/ML dengan model terlatih, atau fallback aturan jika belum ada .pkl."""
+    if bundle is not None:
+        fitur = bundle.get("fitur", FITUR_KEYS)
+        model = bundle["model"]
+        X = pd.DataFrame([{k: sensor_data[k] for k in fitur}])
+        label = str(model.predict(X)[0])
+        probs = {}
+        if hasattr(model, "predict_proba"):
+            proba_arr = model.predict_proba(X)[0]
+            classes = [str(c) for c in getattr(model, "classes_", bundle.get("kelas", []))]
+            probs = {c: float(p) for c, p in zip(classes, proba_arr)}
+            confidence = float(max(proba_arr))
+        else:
+            confidence = 1.0
+        return {
+            "label": label,
+            "confidence": round(confidence, 3),
+            "probs": probs,
+            "sumber": source_name,
+        }
+
+    statuses = [status_parameter(k, sensor_data.get(k)) for k in FITUR_KEYS]
+    statuses = [s for s in statuses if s in URUTAN_STATUS]
+    label = max(statuses, key=lambda s: URUTAN_STATUS[s]) if statuses else "Normal"
+    return {
+        "label": label,
+        "confidence": 0.90,
+        "probs": {label: 0.90},
+        "sumber": "Fallback aturan (model_hidroponik.pkl belum tersedia)",
+    }
+
+
+@st.cache_resource
+def mulai_mqtt(host, port, dev):
+    """Membuka koneksi MQTT terpisah per (host, port, dev) agar aman untuk multi-pengguna."""
+    S = State()
+    base = f"hidroponik/{dev}/"
+    cid = "dash_" + uuid.uuid4().hex[:8]
+    try:
+        client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=cid)
+    except AttributeError:
+        client = mqtt.Client(client_id=cid)
+
+    def on_connect(c, u, f, rc, p=None):
+        with S.lock:
+            S.mqtt_ok = True
+        c.subscribe(base + "#")
+
+    def on_disconnect(c, u, *a):
+        with S.lock:
+            S.mqtt_ok = False
+
+    def on_message(c, u, msg):
+        topic = msg.topic[len(base):]
+        payload = msg.payload.decode(errors="ignore").strip()
+        try:
+            if topic == "telemetry":
+                d = json.loads(payload)
+                with S.lock:
+                    S.last = d
+                    S.last_ts = time.time()
+                    pred = S.pred or {}
+                    S.hist.append({
+                        "ts": datetime.now(),
+                        **d,
+                        "pred_label": pred.get("label", "Belum diprediksi"),
+                        "pred_confidence": pred.get("confidence"),
+                        "dosing_alasan": pred.get("dosing_alasan", "-"),
+                        "sumber": "MQTT",
+                    })
+            elif topic == "prediksi":
+                pred = json.loads(payload)
+                with S.lock:
+                    S.pred = pred
+                    if pred.get("dosing_triggered"):
+                        S.dosing_count += 1
+                    if S.hist:
+                        S.hist[-1]["pred_label"] = pred.get("label", "Belum diprediksi")
+                        S.hist[-1]["pred_confidence"] = pred.get("confidence")
+                        S.hist[-1]["dosing_alasan"] = pred.get("dosing_alasan", "-")
+        except Exception:
+            pass
+
+    client.on_connect = on_connect
+    client.on_disconnect = on_disconnect
+    client.on_message = on_message
+    try:
+        client.connect_async(host, port, 60)
+        client.loop_start()
+    except Exception:
+        with S.lock:
+            S.mqtt_ok = False
+    return S, client, base
+
+
+def data_simulasi(bundle, source_name):
+    """Menghasilkan data sensor simulasi lalu memprediksinya menggunakan model ML/fallback."""
+    skenario = random.choice(["Normal", "Waspada", "Kritis"])
+    base = {
+        "Normal": dict(suhu=27, hum=55, jarak=150, ph=6.0, ppm=700),
+        "Waspada": dict(suhu=34, hum=70, jarak=190, ph=5.4, ppm=580),
+        "Kritis": dict(suhu=38, hum=85, jarak=220, ph=4.8, ppm=400),
+    }[skenario]
+    d = {k: round(v + random.uniform(-1, 1), 2) for k, v in base.items()}
+
+    pred_res = predict_with_bundle(d, bundle, source_name or "Simulasi")
+    label = pred_res["label"]
+
+    kipas, pompa, buzzer = tentukan_perintah(label, d)
+    d["kipas"], d["pompa"], d["buzzer"] = kipas, pompa, buzzer
+
+    boleh_dosing, dosing_alasan = evaluasi_dosing_simulasi(
+        d["ppm"], d["jarak"], allow_trigger=random.random() < 0.35
+    )
+    d["dosing"] = 1 if boleh_dosing else 0
+
+    pred = {
+        "label": label,
+        "confidence": pred_res["confidence"],
+        "probs": pred_res["probs"],
+        "sumber": pred_res["sumber"],
+        "dosing_triggered": boleh_dosing,
+        "dosing_alasan": dosing_alasan,
+    }
+    return d, pred
+
+
+def get_history_df(simulasi, S):
+    """Mengambil DataFrame riwayat sesuai mode (Simulasi atau MQTT)."""
+    if simulasi:
+        rows = list(st.session_state.sim_hist)
+    else:
+        with S.lock:
+            rows = list(S.hist)
+    if not rows:
+        return pd.DataFrame()
+    df = pd.DataFrame(rows)
+    if "ts" in df.columns:
+        df["ts"] = pd.to_datetime(df["ts"])
+    return df
+
+
+def render_hero_banner(simulasi, mqtt_ok, d, pred, dev_id):
+    """Merender hero banner isometrik dengan floating card ringkasan AI/ML."""
+    hero_uri = load_hero_base64(str(HERO_IMAGE_PATH))
+    bg_style = f"background-image: url('{hero_uri}');" if hero_uri else ""
+
+    if simulasi:
+        dot_color = "#EAB308"
+        conn_text = f"Mode Simulasi Aktif · {html.escape(dev_id)}"
+    elif mqtt_ok:
+        dot_color = "#12944E"
+        conn_text = f"MQTT Tersambung · {html.escape(dev_id)}"
+    else:
+        dot_color = "#DC2626"
+        conn_text = f"Menunggu MQTT · {html.escape(dev_id)}"
+
+    pred_label = pred["label"] if pred else "Menunggu"
+    pred_conf = f"{pred['confidence'] * 100:.0f}%" if pred and pred.get("confidence") is not None else "-"
+    badge_color = HEX_LABEL.get(pred_label, "#475569")
+    badge_bg = BG_LABEL.get(pred_label, "#E2E8F0")
+
+    suhu_txt = f"{d['suhu']:.1f}°C" if d and d.get("suhu") is not None else "-"
+    ph_txt = f"{d['ph']:.2f}" if d and d.get("ph") is not None else "-"
+    ppm_txt = f"{d['ppm']:.0f} ppm" if d and d.get("ppm") is not None else "-"
+
+    render_html(f"""
+    <div class="hero-shell" style="{bg_style}">
+        <div class="hero-top-row">
+            <div class="hero-greeting">
+                <h2>Smart Hydroponics ML · Selada 🌱</h2>
+                <p>Pemantauan sensor real-time, prediksi AI/ML, dan dosing nutrisi otomatis · Tim Bit&Byte</p>
+                <span class="status-pill">
+                    <span class="dot" style="background:{dot_color};"></span>
+                    {conn_text}
+                </span>
+            </div>
+            <div class="floating-unit-card">
+                <div class="floating-unit-head">
+                    <span class="floating-unit-title">{html.escape(dev_id.upper())}</span>
+                    <span class="pred-badge" style="color:{badge_color}; background:{badge_bg};">
+                        {html.escape(pred_label)} · {pred_conf}
+                    </span>
+                </div>
+                <div class="floating-row"><span>Suhu udara</span><strong>{suhu_txt}</strong></div>
+                <div class="floating-row"><span>pH larutan</span><strong>{ph_txt}</strong></div>
+                <div class="floating-row"><span>Nutrisi (PPM)</span><strong>{ppm_txt}</strong></div>
+            </div>
+        </div>
+    </div>
+    """)
+
+
+def render_kpi_grid(d, pred, dosing_count):
+    """Merender grid asimetris 3 kartu KPI sensor + 4 kartu progress bergaya referensi."""
+    suhu = d.get("suhu")
+    hum = d.get("hum")
+    ph = d.get("ph")
+    jarak = d.get("jarak")
+    ppm = d.get("ppm")
+
+    s_suhu = status_parameter("suhu", suhu)
+    s_hum = status_parameter("hum", hum)
+    s_ph = status_parameter("ph", ph)
+
+    def kpi_card_html(icon, bg_icon, label, val_str, status_p, desc):
+        c_status = HEX_LABEL.get(status_p, "#64748B")
+        return f"""
+        <div class="kpi-card">
+            <div class="icon-badge" style="background:{bg_icon};">{icon}</div>
+            <div class="kpi-label">{label}</div>
+            <div class="kpi-value-row">
+                <span class="kpi-value">{val_str}</span>
+                <span class="kpi-status" style="color:{c_status};">
+                    <span class="dot" style="background:{c_status};"></span>{status_p}
+                </span>
+            </div>
+            <div class="kpi-desc">{desc}</div>
+        </div>
+        """
+
+    left_cards = f"""
+    <div class="kpi-grid-3">
+        {kpi_card_html("🌡️", "#DCFCE7", "Suhu Udara", "-" if suhu is None else f"{suhu:.1f}°C", s_suhu, deskripsi_sensor("suhu", s_suhu))}
+        {kpi_card_html("💧", "#E0F2FE", "Kelembapan", "-" if hum is None else f"{hum:.0f}%", s_hum, deskripsi_sensor("hum", s_hum))}
+        {kpi_card_html("🧪", "#ECFDF5", "pH Larutan", "-" if ph is None else f"{ph:.2f}", s_ph, deskripsi_sensor("ph", s_ph))}
+    </div>
+    """
+
+    # Hitung persentase progress bar untuk 4 kartu kanan (2x2)
+    air_pct = max(5, min(100, int(((260 - jarak) / 160) * 100))) if jarak is not None else 0
+    air_val = f"{jarak:.0f} cm" if jarak is not None else "-"
+    air_status = status_parameter("jarak", jarak)
+
+    ppm_pct = max(5, min(100, int((ppm / 1000) * 100))) if ppm is not None else 0
+    ppm_val = f"{ppm:.0f} ppm" if ppm is not None else "-"
+    ppm_status = status_parameter("ppm", ppm)
+
+    dosing_pct = max(6, min(100, int((dosing_count / MAX_DOSES_PER_HOUR) * 100))) if dosing_count > 0 else 6
+    dosing_alasan = html.escape(str(pred.get("dosing_alasan", "-"))) if pred else "menunggu data"
+
+    conf_pct = int(round((pred.get("confidence", 0) or 0) * 100)) if pred else 0
+    pred_lbl = html.escape(str(pred.get("label", "Menunggu"))) if pred else "Menunggu"
+    pred_color = HEX_LABEL.get(pred.get("label") if pred else "", "#EA580C")
+
+    right_cards = f"""
+    <div class="prog-grid-2x2">
+        <div class="prog-card">
+            <div class="prog-top">
+                <div class="prog-left">
+                    <div class="icon-badge" style="background:#DBEAFE;">🌊</div>
+                    <div class="prog-title">Level Air Tandon</div>
+                </div>
+                <div class="prog-val">{air_val}</div>
+            </div>
+            <div class="prog-track"><div class="prog-fill" style="width:{air_pct}%; background:#2563EB;"></div></div>
+            <div class="prog-sub">Status air: {air_status} (kritis ≥ {JARAK_AIR_KRITIS} cm)</div>
+        </div>
+        <div class="prog-card">
+            <div class="prog-top">
+                <div class="prog-left">
+                    <div class="icon-badge" style="background:#F3E8FF;">🌿</div>
+                    <div class="prog-title">Konsentrasi PPM</div>
+                </div>
+                <div class="prog-val">{ppm_val}</div>
+            </div>
+            <div class="prog-track"><div class="prog-fill" style="width:{ppm_pct}%; background:#9333EA;"></div></div>
+            <div class="prog-sub">Target ideal 560–840 ppm ({ppm_status})</div>
+        </div>
+        <div class="prog-card">
+            <div class="prog-top">
+                <div class="prog-left">
+                    <div class="icon-badge" style="background:#FCE7F3;">💉</div>
+                    <div class="prog-title">Dosing Nutrisi</div>
+                </div>
+                <div class="prog-val">{dosing_count} / {MAX_DOSES_PER_HOUR}</div>
+            </div>
+            <div class="prog-track"><div class="prog-fill" style="width:{dosing_pct}%; background:#DB2777;"></div></div>
+            <div class="prog-sub">{dosing_alasan}</div>
+        </div>
+        <div class="prog-card">
+            <div class="prog-top">
+                <div class="prog-left">
+                    <div class="icon-badge" style="background:#FFEDD5;">🤖</div>
+                    <div class="prog-title">Prediksi AI/ML</div>
+                </div>
+                <div class="prog-val">{pred_lbl} · {conf_pct}%</div>
+            </div>
+            <div class="prog-track"><div class="prog-fill" style="width:{max(conf_pct, 5)}%; background:{pred_color};"></div></div>
+            <div class="prog-sub">Keyakinan klasifikasi kondisi selada</div>
+        </div>
+    </div>
+    """
+
+    col_l, col_r = st.columns([1.15, 1.0], gap="medium")
+    with col_l:
+        render_html(left_cards)
+    with col_r:
+        render_html(right_cards)
+
+
+def render_donut_system_card(d, pred):
+    """Kartu kiri bawah: Donut gauge confidence AI/ML & status aktuator."""
+    conf = int(round((pred.get("confidence", 0) or 0) * 100)) if pred else 0
+    label = pred.get("label", "Menunggu") if pred else "Menunggu"
+    color = HEX_LABEL.get(label, "#12944E")
+    sumber = pred.get("sumber", "predict_service.py (MQTT)") if pred else "Menunggu telemetry"
+
+    with st.container(border=True):
+        st.markdown("**Kepercayaan Model & Aktuator**")
+        st.caption(f"Sumber: {sumber}")
+
+        c_ring, c_stat = st.columns([1.2, 0.9], vertical_alignment="center")
+        with c_ring:
+            fig_donut = go.Figure(
+                go.Pie(
+                    values=[max(conf, 1), max(100 - conf, 0)],
+                    hole=0.72,
+                    sort=False,
+                    direction="clockwise",
+                    textinfo="none",
+                    hoverinfo="skip",
+                    marker=dict(colors=[color, "#E5EDE2"]),
+                )
+            )
+            fig_donut.update_layout(
+                height=165,
+                margin=dict(l=4, r=4, t=4, b=4),
+                showlegend=False,
+                paper_bgcolor="rgba(0,0,0,0)",
+                plot_bgcolor="rgba(0,0,0,0)",
+                annotations=[
+                    dict(
+                        text=f"<b>{conf}%</b>",
+                        x=0.5,
+                        y=0.5,
+                        font=dict(size=24, color="#142419"),
+                        showarrow=False,
+                    )
+                ],
+            )
+            st.plotly_chart(fig_donut, width="stretch", config={"displayModeBar": False})
+
+        with c_stat:
+            aktif_n = sum(1 for a in AKTUATOR if d.get(a["k"]) == 1)
+            st.markdown(f":{WARNA_LABEL.get(label, 'gray')}[● **{label}**]")
+            st.markdown(f"**{aktif_n}/{len(AKTUATOR)}** Aktuator ON")
+            st.caption("Update otomatis dari prediksi ML.")
+
+        pills_html = '<div class="act-pills">'
+        for a in AKTUATOR:
+            is_on = d.get(a["k"]) == 1
+            cls = "act-pill act-on" if is_on else "act-pill"
+            badge = "🟢 ON" if is_on else "⚪ OFF"
+            pills_html += f'<div class="{cls}"><span>{a["n"]}</span><span>{badge}</span></div>'
+        pills_html += "</div>"
+        render_html(pills_html)
+
+
+def grafik_sensor(df, metrik, menit):
+    """Render grafik tren sensor bergaya bersih dengan Plotly."""
+    if df.empty:
+        st.info("Grafik terisi setelah data sensor masuk.")
+        return
+
+    batas_waktu = datetime.now() - pd.Timedelta(minutes=menit)
+    df_win = df[df["ts"] >= batas_waktu].copy()
+    if df_win.empty:
+        df_win = df.tail(50).copy()
+
+    fig = go.Figure()
+    if metrik == "Semua (Normalisasi)":
+        palette = {
+            "suhu": "#0EA5E9",
+            "hum": "#12944E",
+            "jarak": "#6366F1",
+            "ph": "#F59E0B",
+            "ppm": "#EC4899",
+        }
+        for f in FITUR:
+            k = f["k"]
+            if k in df_win.columns and df_win[k].notna().any():
+                s = pd.to_numeric(df_win[k], errors="coerce")
+                span = s.max() - s.min()
+                norm = ((s - s.min()) / span * 100) if span and span > 0 else s * 0 + 50
+                fig.add_trace(
+                    go.Scatter(
+                        x=df_win["ts"],
+                        y=norm.round(1),
+                        mode="lines",
+                        name=f"{f['n']} (norm %)",
+                        line=dict(color=palette.get(k, "#12944E"), width=2.2),
+                    )
+                )
+        yaxis_title = "Skala Normalisasi (0–100%)"
+    elif metrik in df_win.columns:
+        meta = next(f for f in FITUR if f["k"] == metrik)
+        fig.add_trace(
+            go.Scatter(
+                x=df_win["ts"],
+                y=df_win[metrik],
+                mode="lines+markers",
+                name=meta["n"],
+                line=dict(color="#12944E", width=2.5),
+                marker=dict(size=5, color="#0EA5E9"),
+                fill="tozeroy",
+                fillcolor="rgba(18, 148, 78, 0.08)",
+            )
+        )
+        if metrik == "suhu":
+            fig.add_hline(y=32, line_dash="dash", line_color="#EA580C", annotation_text="Waspada (>32°C)")
+            fig.add_hline(y=36, line_dash="dash", line_color="#DC2626", annotation_text="Kritis (>36°C)")
+        elif metrik == "hum":
+            fig.add_hline(y=65, line_dash="dash", line_color="#EA580C", annotation_text="Waspada (>65%)")
+            fig.add_hline(y=78, line_dash="dash", line_color="#DC2626", annotation_text="Kritis (>78%)")
+        elif metrik == "jarak":
+            fig.add_hline(y=180, line_dash="dash", line_color="#EA580C", annotation_text="Waspada (>180cm)")
+            fig.add_hline(y=200, line_dash="dash", line_color="#DC2626", annotation_text="Kritis (>=200cm)")
+        elif metrik == "ph":
+            fig.add_hrect(y0=5.5, y1=6.5, fillcolor="#12944E", opacity=0.08, line_width=0, annotation_text="Normal")
+        elif metrik == "ppm":
+            fig.add_hrect(y0=560, y1=840, fillcolor="#12944E", opacity=0.08, line_width=0, annotation_text="Normal")
+            fig.add_hline(y=PPM_BATAS_DOSING, line_dash="dot", line_color="#9333EA", annotation_text="Batas Dosing (<560)")
+        yaxis_title = f"{meta['n']} ({meta['u']})" if meta["u"] else meta["n"]
+    else:
+        st.info("Parameter belum tersedia di data masuk.")
+        return
+
+    fig.update_layout(
+        height=255,
+        margin=dict(l=8, r=8, t=28, b=8),
+        paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(0,0,0,0)",
+        yaxis_title=yaxis_title,
+        xaxis_title=None,
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+        xaxis=dict(showgrid=False),
+        yaxis=dict(gridcolor="rgba(20, 36, 25, 0.08)"),
+    )
+    st.plotly_chart(fig, width="stretch")
+
+
+def render_tabel_sensor(df, key_prefix="tbl", max_rows=None):
+    """Render tabel data sensor beserta hasil prediksi AI/ML."""
+    if df.empty:
+        st.info("Belum ada data untuk ditampilkan di tabel.")
+        return
+
+    df_view = df.sort_values("ts", ascending=False).copy()
+    if max_rows is not None:
+        df_view = df_view.head(max_rows)
+
+    kolom_tampil = [
+        c for c in [
+            "ts", "suhu", "hum", "jarak", "ph", "ppm",
+            "pred_label", "pred_confidence", "kipas", "pompa", "buzzer", "dosing",
+            "dosing_alasan", "sumber",
+        ] if c in df_view.columns
+    ]
+    df_view = df_view[kolom_tampil]
+    if "ts" in df_view.columns:
+        df_view["ts"] = pd.to_datetime(df_view["ts"]).dt.strftime("%Y-%m-%d %H:%M:%S")
+    if "pred_confidence" in df_view.columns:
+        df_view["pred_confidence"] = df_view["pred_confidence"].apply(
+            lambda v: f"{v * 100:.1f}%" if pd.notna(v) else "-"
+        )
+    for ak in ["kipas", "pompa", "buzzer", "dosing"]:
+        if ak in df_view.columns:
+            df_view[ak] = df_view[ak].apply(lambda v: "ON" if v == 1 else "OFF")
+
+    rename_map = {
+        "ts": "Waktu",
+        "suhu": "Suhu (°C)",
+        "hum": "Kelembapan (%)",
+        "jarak": "Jarak Air (cm)",
+        "ph": "pH",
+        "ppm": "PPM",
+        "pred_label": "Prediksi AI/ML",
+        "pred_confidence": "Confidence",
+        "kipas": "Kipas",
+        "pompa": "Pompa",
+        "buzzer": "Buzzer",
+        "dosing": "Dosing",
+        "dosing_alasan": "Alasan Dosing",
+        "sumber": "Sumber",
+    }
+    st.dataframe(
+        df_view.rename(columns=rename_map),
+        width="stretch",
+        hide_index=True,
+        key=f"{key_prefix}_df",
+    )
+
+
+def render_export_buttons(df, prefix="hidroponik_data", key_prefix="exp"):
+    """Tombol export data ke format CSV dan JSON."""
+    if df.empty:
+        return
+    df_export = df.copy()
+    if "ts" in df_export.columns:
+        df_export["ts"] = pd.to_datetime(df_export["ts"]).dt.strftime("%Y-%m-%d %H:%M:%S")
+
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    c1, c2 = st.columns(2)
+    with c1:
+        csv_bytes = df_export.to_csv(index=False).encode("utf-8")
+        st.download_button(
+            label="⬇️ Export CSV",
+            data=csv_bytes,
+            file_name=f"{prefix}_{stamp}.csv",
+            mime="text/csv",
+            width="stretch",
+            key=f"{key_prefix}_csv",
+        )
+    with c2:
+        json_bytes = df_export.to_json(orient="records", indent=2, force_ascii=False).encode("utf-8")
+        st.download_button(
+            label="⬇️ Export JSON",
+            data=json_bytes,
+            file_name=f"{prefix}_{stamp}.json",
+            mime="application/json",
+            width="stretch",
+            key=f"{key_prefix}_json",
+        )
+
+
+def render_live_section(simulasi, S, bundle, model_source, metrik, menit):
+    """Merender tampilan utama bergaya referensi: Hero -> KPI Cards -> Donut + Tren -> Tabel."""
+    if simulasi:
+        d, pred = data_simulasi(bundle, model_source)
+        row = {
+            "ts": datetime.now(),
+            **d,
+            "pred_label": pred["label"],
+            "pred_confidence": pred["confidence"],
+            "dosing_alasan": pred["dosing_alasan"],
+            "sumber": "Simulasi",
+        }
+        st.session_state.sim_hist.append(row)
+        if pred["dosing_triggered"]:
+            st.session_state.sim_dosing_count += 1
+        st.session_state.sim_last_pred = pred
+        dosing_count = st.session_state.sim_dosing_count
+        mqtt_ok = True
+    else:
+        with S.lock:
+            d = dict(S.last) if S.last else None
+            pred = dict(S.pred) if S.pred else None
+            dosing_count = S.dosing_count
+            mqtt_ok = S.mqtt_ok
+        if d is not None and pred is None:
+            local_res = predict_with_bundle(d, bundle, model_source or "Prediksi Lokal Dashboard")
+            _, alasan = evaluasi_dosing_simulasi(d.get("ppm"), d.get("jarak"), allow_trigger=False)
+            pred = {
+                "label": local_res["label"],
+                "confidence": local_res["confidence"],
+                "probs": local_res["probs"],
+                "sumber": local_res["sumber"],
+                "dosing_triggered": False,
+                "dosing_alasan": alasan,
+            }
+
+    render_hero_banner(simulasi, mqtt_ok, d, pred, st.session_state.mqtt_dev)
+
+    if d:
+        render_kpi_grid(d, pred, dosing_count)
+
+        st.write("")
+        df = get_history_df(simulasi, S)
+        col_donut, col_trend = st.columns([0.9, 1.8], gap="medium")
+        with col_donut:
+            render_donut_system_card(d, pred)
+        with col_trend:
+            with st.container(border=True):
+                h_l, h_r = st.columns([1.3, 1.0])
+                with h_l:
+                    st.markdown("**Tren Data Sensor**")
+                    st.caption(f"Menampilkan {menit} menit terakhir · {len(df)} titik data")
+                with h_r:
+                    st.caption("Ganti parameter & rentang di panel kontrol kiri.")
+                grafik_sensor(df, metrik, menit)
+
+        with st.container(border=True):
+            t_l, t_r = st.columns([1.4, 1.0], vertical_alignment="center")
+            with t_l:
+                st.markdown("**Tabel Pembacaan Terbaru (10 Baris)**")
+                st.caption("Data sensor real-time tergabung dengan hasil prediksi AI/ML dan aktuator.")
+            with t_r:
+                render_export_buttons(df, prefix="hidroponik_live", key_prefix="exp_live_quick")
+            render_tabel_sensor(df, key_prefix="live_recent", max_rows=10)
+    else:
+        with st.container(border=True):
+            st.info(
+                "Menunggu telemetry masuk dari perangkat ESP32... "
+                "Aktifkan **Mode Simulasi (tanpa hardware)** di sidebar untuk demo langsung, "
+                "atau gunakan tab **Uji Prediksi AI/ML** untuk menguji input manual."
+            )
+
+
+@st.fragment(run_every=2)
+def live_fragment_auto(simulasi, S, bundle, model_source, metrik, menit):
+    render_live_section(simulasi, S, bundle, model_source, metrik, menit)
+
+
+# ======================== UI UTAMA ========================
+init_session_state()
+inject_custom_css()
+
+with st.sidebar:
+    st.markdown("### 🌱 Bit&Byte AIoT")
+    st.caption("Smart Hydroponics Control")
+
+    st.markdown("**Navigasi**")
+    nav_items = [
+        ("monitoring", "🏠  Ringkasan & Monitoring"),
+        ("uji_ml", "🤖  Uji Prediksi AI/ML"),
+        ("tabel_export", "📊  Tabel Data & Export"),
+    ]
+    for nav_id, nav_label in nav_items:
+        is_active = st.session_state.active_menu == nav_id
+        if st.button(
+            nav_label,
+            key=f"nav_{nav_id}",
+            type="primary" if is_active else "secondary",
+            width="stretch",
+        ):
+            st.session_state.active_menu = nav_id
+            st.rerun()
+
+    st.divider()
+    simulasi = st.toggle("Mode Simulasi (tanpa hardware)", value=False, key="toggle_simulasi")
+    auto_refresh = st.toggle("Auto-refresh live (2 detik)", value=True, key="toggle_auto_refresh")
+
+    st.divider()
+    st.markdown("**Tampilan Grafik Tren**")
+    opsi_grafik = ["Semua (Normalisasi)"] + FITUR_KEYS
+    metrik = st.selectbox(
+        "Parameter grafik",
+        opsi_grafik,
+        format_func=lambda k: k if k == "Semua (Normalisasi)" else next(f["n"] for f in FITUR if f["k"] == k),
+        key="trend_metric",
+    )
+    menit = st.radio(
+        "Rentang waktu",
+        [5, 15, 30, 60],
+        horizontal=True,
+        format_func=lambda m: f"{m}m",
+        key="trend_minutes",
+    )
+
+    st.divider()
+    with st.expander("🔌 Konfigurasi MQTT", expanded=False):
+        with st.form("form_koneksi_mqtt"):
+            host_in = st.text_input("Broker", value=st.session_state.mqtt_host)
+            port_in = st.number_input(
+                "Port", value=int(st.session_state.mqtt_port), min_value=1, max_value=65535, step=1
+            )
+            dev_in = st.text_input("ID perangkat", value=st.session_state.mqtt_dev)
+            if st.form_submit_button("Terapkan Konfigurasi", width="stretch"):
+                st.session_state.mqtt_host = host_in.strip() or "broker.hivemq.com"
+                st.session_state.mqtt_port = int(port_in)
+                st.session_state.mqtt_dev = dev_in.strip() or "bitbyte_ml_uniku"
+                st.success("Konfigurasi MQTT tersimpan di sesi ini.")
+
+    with st.expander("🤖 Model AI/ML (.pkl)", expanded=False):
+        uploaded_model = st.file_uploader("Unggah model .pkl (opsional)", type=["pkl"])
+        bundle, model_source = find_model_bundle(uploaded_model)
+        if bundle is not None:
+            st.success(f"Aktif: {model_source}")
+        else:
+            st.info("Belum ada `model_hidroponik.pkl`. Memakai MQTT / fallback aturan.")
+
+    if st.button("🗑️ Reset Riwayat Sesi", width="stretch"):
+        st.session_state.sim_hist.clear()
+        st.session_state.sim_dosing_count = 0
+        st.session_state.manual_preds = []
+        st.rerun()
+
+S, client, base = mulai_mqtt(
+    st.session_state.mqtt_host,
+    st.session_state.mqtt_port,
+    st.session_state.mqtt_dev,
+)
+
+# Baris aksi cepat di kanan atas (serasi dengan gaya pill referensi)
+top_l, top_b1, top_b2 = st.columns([2.6, 0.85, 0.85], vertical_alignment="center")
+with top_l:
+    judul_halaman = {
+        "monitoring": "Ringkasan & Pemantauan Real-Time",
+        "uji_ml": "Uji Prediksi Model AI/ML (Input Form)",
+        "tabel_export": "Tabel Riwayat Lengkap & Export Data",
+    }.get(st.session_state.active_menu, "Ringkasan")
+    st.caption(f"🌱 Smart Hydroponics AIoT · **{judul_halaman}**")
+with top_b1:
+    if st.session_state.active_menu != "uji_ml":
+        if st.button("🤖 Uji Prediksi ML", key="quick_uji_ml", width="stretch"):
+            st.session_state.active_menu = "uji_ml"
+            st.rerun()
+    else:
+        if st.button("🏠 Ke Monitoring", key="quick_home_1", width="stretch"):
+            st.session_state.active_menu = "monitoring"
+            st.rerun()
+with top_b2:
+    if st.session_state.active_menu != "tabel_export":
+        if st.button("📊 Tabel & Export", key="quick_tabel", type="primary", width="stretch"):
+            st.session_state.active_menu = "tabel_export"
+            st.rerun()
+    else:
+        if st.button("🏠 Ke Monitoring", key="quick_home_2", type="primary", width="stretch"):
+            st.session_state.active_menu = "monitoring"
+            st.rerun()
+
+if st.session_state.active_menu == "monitoring":
+    if auto_refresh:
+        live_fragment_auto(simulasi, S, bundle, model_source, metrik, menit)
+    else:
+        render_live_section(simulasi, S, bundle, model_source, metrik, menit)
+
+elif st.session_state.active_menu == "uji_ml":
+    with st.container(border=True):
+        st.subheader("Simulasi Input Sensor & Prediksi Model AI/ML")
+        st.caption(
+            "Masukkan nilai parameter hidroponik di bawah untuk menguji prediksi model AI/ML, "
+            "rekomendasi aktuator, dan status dosing. Semua hasil uji tersimpan di `session_state`."
+        )
+
+        with st.form("form_uji_prediksi"):
+            c1, c2, c3 = st.columns(3)
+            in_suhu = c1.number_input("Suhu (°C)", min_value=0.0, max_value=60.0, value=27.5, step=0.5)
+            in_hum = c2.number_input("Kelembapan (%)", min_value=0.0, max_value=100.0, value=58.0, step=1.0)
+            in_jarak = c3.number_input("Jarak air (cm)", min_value=0.0, max_value=400.0, value=150.0, step=1.0)
+
+            c4, c5, c6 = st.columns(3)
+            in_ph = c4.number_input("pH Larutan", min_value=0.0, max_value=14.0, value=6.0, step=0.1)
+            in_ppm = c5.number_input("TDS / PPM", min_value=0.0, max_value=2000.0, value=700.0, step=10.0)
+            in_catatan = c6.text_input("Catatan skenario (opsional)", value=st.session_state.catatan_sesi)
+
+            simpan_ke_riwayat = st.checkbox("Tambahkan hasil uji ke riwayat tabel simulasi", value=True)
+            submitted = st.form_submit_button("🔍 Jalankan Prediksi AI/ML", type="primary", width="stretch")
+
+    if submitted:
+        st.session_state.catatan_sesi = in_catatan
+        sensor_input = {
+            "suhu": float(in_suhu),
+            "hum": float(in_hum),
+            "jarak": float(in_jarak),
+            "ph": float(in_ph),
+            "ppm": float(in_ppm),
+        }
+        pred_res = predict_with_bundle(sensor_input, bundle, model_source)
+        label = pred_res["label"]
+        kipas, pompa, buzzer = tentukan_perintah(label, sensor_input)
+        dosing_ok, dosing_alasan = evaluasi_dosing_simulasi(in_ppm, in_jarak, allow_trigger=True)
+
+        record = {
+            "ts": datetime.now(),
+            **sensor_input,
+            "pred_label": label,
+            "pred_confidence": pred_res["confidence"],
+            "kipas": kipas,
+            "pompa": pompa,
+            "buzzer": buzzer,
+            "dosing": 1 if dosing_ok else 0,
+            "dosing_alasan": dosing_alasan,
+            "catatan": in_catatan or "-",
+            "sumber": f"Uji Form ({pred_res['sumber']})",
+        }
+        st.session_state.manual_preds.append(record)
+        if simpan_ke_riwayat:
+            st.session_state.sim_hist.append(record)
+
+        with st.container(border=True):
+            warna = WARNA_LABEL.get(label, "gray")
+            st.markdown(
+                f"### Hasil Prediksi: :{warna}[**{label}**] "
+                f"(Confidence: **{pred_res['confidence'] * 100:.1f}%**)"
+            )
+            st.caption(f"Diprediksi menggunakan: {pred_res['sumber']}")
+
+            r1, r2, r3, r4 = st.columns(4)
+            r1.metric("Kipas", "ON" if kipas else "OFF")
+            r2.metric("Pompa Sirkulasi", "ON" if pompa else "OFF")
+            r3.metric("Buzzer", "ON" if buzzer else "OFF")
+            r4.metric("Pompa Dosing", "PULSE" if dosing_ok else "OFF", delta=dosing_alasan, delta_color="off")
+
+            if pred_res.get("probs"):
+                st.markdown("**Probabilitas Kelas:**")
+                prob_df = pd.DataFrame(
+                    [{"Kelas": k, "Probabilitas (%)": round(v * 100, 1)} for k, v in pred_res["probs"].items()]
+                )
+                st.dataframe(prob_df, width="stretch", hide_index=True)
+
+    if st.session_state.manual_preds:
+        with st.container(border=True):
+            st.subheader("Riwayat Uji Input Form (Session State)")
+            df_manual = pd.DataFrame(st.session_state.manual_preds)
+            render_tabel_sensor(df_manual, key_prefix="manual_tbl")
+            render_export_buttons(df_manual, prefix="uji_prediksi_manual", key_prefix="exp_manual")
+
+elif st.session_state.active_menu == "tabel_export":
+    with st.container(border=True):
+        st.subheader("Tabel Riwayat Sensor & Hasil Prediksi Lengkap")
+        sumber_tbl = st.radio(
+            "Sumber data tabel",
+            ["Sesuai Mode Aktif", "Riwayat Simulasi & Uji Form", "Riwayat MQTT Live"],
+            horizontal=True,
+            key="sumber_data_tabel",
+        )
+        if sumber_tbl == "Riwayat Simulasi & Uji Form":
+            df_all = get_history_df(True, S)
+        elif sumber_tbl == "Riwayat MQTT Live":
+            df_all = get_history_df(False, S)
+        else:
+            df_all = get_history_df(simulasi, S)
+
+        if df_all.empty:
+            st.info(
+                "Belum ada data riwayat. Aktifkan **Mode Simulasi**, kirim telemetry dari ESP32/MQTT, "
+                "atau lakukan **Uji Prediksi AI/ML** dengan opsi simpan ke riwayat."
+            )
+        else:
+            with st.form("form_filter_tabel"):
+                fc1, fc2 = st.columns([3, 1])
+                opsi_label = ["Normal", "Waspada", "Kritis", "Belum diprediksi"]
+                selected_labels = fc1.multiselect(
+                    "Filter berdasarkan label prediksi AI/ML",
+                    options=opsi_label,
+                    default=[lbl for lbl in st.session_state.filter_labels if lbl in opsi_label],
+                )
+                limit_rows = fc2.number_input(
+                    "Maks. baris tampil",
+                    min_value=10,
+                    max_value=1500,
+                    value=int(st.session_state.table_limit),
+                    step=10,
+                )
+                if st.form_submit_button("Terapkan Filter"):
+                    st.session_state.filter_labels = selected_labels
+                    st.session_state.table_limit = int(limit_rows)
+
+            df_filtered = df_all.copy()
+            if "pred_label" in df_filtered.columns and st.session_state.filter_labels:
+                df_filtered = df_filtered[df_filtered["pred_label"].isin(st.session_state.filter_labels)]
+
+            m1, m2, m3 = st.columns(3)
+            m1.metric("Total Data Tersimpan", len(df_all))
+            m2.metric("Data Setelah Filter", len(df_filtered))
+            if "pred_label" in df_filtered.columns and not df_filtered.empty:
+                m3.metric("Kondisi Dominan", df_filtered["pred_label"].mode().iloc[0])
+
+            render_tabel_sensor(df_filtered, key_prefix="full_tbl", max_rows=st.session_state.table_limit)
+
+            st.subheader("Export Data")
+            render_export_buttons(df_filtered, prefix="hidroponik_riwayat", key_prefix="exp_full")
+
+            c_stat, c_dist = st.columns(2)
+            with c_stat:
+                st.markdown("**Ringkasan Statistik Sensor**")
+                cols_num = [c for c in FITUR_KEYS if c in df_filtered.columns]
+                if cols_num:
+                    st.dataframe(df_filtered[cols_num].describe().round(2), width="stretch")
+            with c_dist:
+                st.markdown("**Distribusi Prediksi AI/ML**")
+                if "pred_label" in df_filtered.columns and not df_filtered.empty:
+                    counts = df_filtered["pred_label"].value_counts().reset_index()
+                    counts.columns = ["Label", "Jumlah"]
+                    fig_bar = px.bar(
+                        counts,
+                        x="Label",
+                        y="Jumlah",
+                        color="Label",
+                        color_discrete_map=HEX_LABEL,
+                        height=280,
+                    )
+                    fig_bar.update_layout(
+                        margin=dict(l=10, r=10, t=10, b=10),
+                        showlegend=False,
+                        paper_bgcolor="rgba(0,0,0,0)",
+                        plot_bgcolor="rgba(0,0,0,0)",
+                    )
+                    st.plotly_chart(fig_bar, width="stretch")

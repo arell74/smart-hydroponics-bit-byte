@@ -1,0 +1,18 @@
+# Virtual environment & Python cache
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Node.js (jika menjalankan build_report.js di docs/)
+node_modules/
+
+# Streamlit secrets (jangan pernah commit kredensial)
+.streamlit/secrets.toml
+
+# Dataset uji coba / file sementara
+data_collection/dataset_uji_coba.csv
+*.log
+.DS_Store
+Thumbs.db
