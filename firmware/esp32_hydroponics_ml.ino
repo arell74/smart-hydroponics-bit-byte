@@ -1,250 +1,391 @@
 /*
-  Smart Hydroponics AIoT - ML Edition
+  Smart Hydroponics AIoT - ML Edition (Hardware Riil Edition)
   Tim bit&byte - Universitas Kuningan / Samsung Innovation Campus Batch 8
 
-  Firmware ESP32: membaca sensor (DHT11, HC-SR04, pH, TDS), mempublikasikan
-  telemetry via MQTT, dan menerima perintah aktuator (kipas, pompa, buzzer,
-  pompa dosing nutrisi) dari service prediksi ML di sisi Python
-  (predict_service.py).
+  Firmware ESP32 untuk sistem hidroponik tertutup (Selada / Lettuce) di dalam
+  Box Panel Listrik Custom:
+  - Sensor: pH H-101 (kalibrasi 3 titik: 4.00, 6.86, 9.18), TDS/EC, HC-SR04,
+    dan DHT11 (opsional).
+  - Isolasi Listrik pH & TDS: pembacaan bergantian dengan memutus daya modul
+    TDS (PIN_TDS_PWR = LOW) saat membaca probe pH H-101 untuk mencegah ground loop.
+  - HMI Panel: LCD 16x2 I2C + tombol navigasi (SET, UP, DOWN, RST) + 3 Pilot Lamp
+    (Hijau, Kuning, Merah).
+  - Aktuator (Relay 8-Channel): Pompa Sirkulasi AC 220V, Pompa Peristaltik AB Mix A,
+    AB Mix B (terpisah), pH Down (pH-), pH Up (pH+), dan Pompa Refill Air Baku.
 
-  PENTING - perbedaan dari versi rule-based sebelumnya:
-  Firmware ini TIDAK menjalankan logika if-else untuk menentukan kondisi
-  tanaman (Normal/Waspada/Kritis). Keputusan itu dihasilkan oleh model
-  Machine Learning di predict_service.py, lalu dikirim balik ke firmware
-  sebagai perintah ON/OFF biasa lewat topik cmd/*.
+  PENTING (Syarat Wajib SIC Batch 8):
+  Firmware ini DILARANG menjalankan logika if-else manual untuk menentukan
+  kondisi tanaman atau memicu dosis nutrisi/pH. Seluruh keputusan aktuator dan
+  pilot lamp berasal dari output prediksi model Machine Learning (predict_service.py)
+  yang dikirim melalui topik MQTT cmd/*.
 
-  Pengaman lokal (tetap berjalan walau predict_service.py atau jaringan
-  terputus):
-    1. Paksa pompa sirkulasi mati jika sensor jarak air error.
-    2. Pompa dosing nutrisi (peristaltik) HANYA berjalan sebagai "pulsa"
-       berdurasi tetap (DOSING_PULSA_MS) setiap menerima perintah PULSE,
-       lalu mati sendiri -- tidak bisa dibuat menyala terus-menerus oleh
-       perintah luar manapun. Ini mencegah overdosis larutan nutrisi
-       walau ada bug di sisi Python atau koneksi tersangkut.
+  Pengaman lokal perangkat keras (non-rule-based):
+  1. Hard safety cap: semua pompa peristaltik (AB Mix A, AB Mix B, pH-, pH+) dan
+     refill hanya berjalan sebagai PULSA berdurasi tetap (DOSING_PULSA_MS /
+     REFILL_PULSA_MS) lalu mati otomatis -- tidak bisa menyala terus-menerus.
+  2. Jika sensor jarak air HC-SR04 error (< 0), pompa sirkulasi & refill dipaksa
+     aman OFF.
+  3. Fail-safe timeout 15 menit jika koneksi ke predict_service.py terputus.
+  4. Tombol RST berfungsi sebagai emergency stop lokal untuk menghentikan pulsa dosing.
 
-  Library yang dibutuhkan (install via Library Manager Arduino IDE):
-    - DHT sensor library (Adafruit)
-    - Adafruit Unified Sensor
-    - PubSubClient
-    - Adafruit SSD1306 + Adafruit GFX (kalau USE_OLED = 1)
-
-  Sebelum upload:
-    1. Isi WIFI_SSID, WIFI_PASSWORD di bawah.
-    2. Kalibrasi ulang adcKePh() dan adcKePpm() (lihat komentar TODO KALIBRASI).
-    3. Pastikan ID_PERANGKAT unik, karena broker.hivemq.com bersifat publik.
+  Library Arduino IDE yang dibutuhkan:
+  - PubSubClient
+  - LiquidCrystal_I2C
+  - DHT sensor library (Adafruit) + Adafruit Unified Sensor (jika USE_DHT = 1)
 */
 
 #include <WiFi.h>
 #include <PubSubClient.h>
-#include <DHT.h>
 #include <Wire.h>
+#include <LiquidCrystal_I2C.h>
 
-#define USE_OLED 1   // set ke 0 kalau OLED/LCD I2C belum terpasang
-
-#if USE_OLED
-#include <Adafruit_GFX.h>
-#include <Adafruit_SSD1306.h>
+#define USE_DHT 1
+#if USE_DHT
+#include <DHT.h>
 #endif
 
 // ---------------- Konfigurasi WiFi & MQTT ----------------
+// Jangan isi kredensial asli sebelum commit/push ke repositori publik!
 const char* WIFI_SSID     = "ISI_SSID_WIFI";
 const char* WIFI_PASSWORD = "ISI_PASSWORD_WIFI";
 const char* MQTT_HOST     = "broker.hivemq.com";
 const int   MQTT_PORT     = 1883;
-const char* ID_PERANGKAT  = "bitbyte_ml_uniku"; // ganti jika perlu, harus unik
+const char* ID_PERANGKAT  = "bitbyte_ml_uniku"; // ganti unik per perangkat
 
-String TOPIC_PREFIX, TOPIC_TELEMETRY, TOPIC_STATUS, TOPIC_PRED;
-String TOPIC_CMD_KIPAS, TOPIC_CMD_POMPA, TOPIC_CMD_BUZZER, TOPIC_CMD_DOSING;
+const char* TOPIC_SENSOR_DATA = "hidroponik/sensor/data"; // QoS 0
+const char* TOPIC_CONTROL_CMD = "hidroponik/control/cmd"; // QoS 1
+String TOPIC_STATUS;
 
-// ---------------- Pin ----------------
-#define PIN_DHT          27
-#define DHTTYPE          DHT11
+// ---------------- Pemetaan Pin Sensor & I2C ----------------
+#define PIN_I2C_SDA      21
+#define PIN_I2C_SCL      22
 #define PIN_TRIG         25
 #define PIN_ECHO         26
-#define PIN_PH           35
-#define PIN_TDS          32
-#define PIN_RELAY_KIPAS  18
-#define PIN_RELAY_POMPA  19
-#define PIN_BUZZER       23
-#define PIN_RELAY_DOSING 4   // relay ke-3 (reuse channel yang sebelumnya untuk lampu)
-#define PIN_SDA          21
-#define PIN_SCL          22
+#define PIN_DHT          27
+#define DHTTYPE          DHT11
+#define PIN_PH           35   // ADC1 - Probe pH H-101
+#define PIN_TDS          32   // ADC1 - Probe TDS/EC
+#define PIN_TDS_PWR      33   // Kontrol daya modul TDS (isolasi listrik saat baca pH)
 
-#define RELAY_AKTIF_HIGH true // ganti ke false jika modul relaymu aktif-LOW
+// ---------------- Pemetaan Pin Tombol Navigasi Panel ----------------
+#define PIN_BTN_SET      34   // Input-only (pakai pull-up eksternal 10k)
+#define PIN_BTN_UP       36   // Input-only (pakai pull-up eksternal 10k)
+#define PIN_BTN_DOWN     39   // Input-only (pakai pull-up eksternal 10k)
+#define PIN_BTN_RST      13   // Input internal pull-up (Emergency stop / reset LCD)
 
-// Durasi satu "pulsa" dosing nutrisi. TODO KALIBRASI: ukur dulu debit pompa
-// peristaltik-mu (ml per detik) dengan gelas ukur, lalu sesuaikan durasi ini
-// supaya satu pulsa = volume dosis yang diinginkan (mis. 2-5 ml per pulsa).
-const unsigned long DOSING_PULSA_MS = 3000;
+// ---------------- Pemetaan Relay 8-Channel & Pilot Lamp ----------------
+// Sesuaikan urutan GPIO dengan kabel ke modul Relay 8-Channel di box panel
+#define PIN_RELAY_SIRKULASI 18  // CH1: Pompa Submersible AC 220V
+#define PIN_RELAY_AB_A      19  // CH2: Pompa Peristaltik Nutrisi AB Mix A
+#define PIN_RELAY_AB_B      4   // CH3: Pompa Peristaltik Nutrisi AB Mix B
+#define PIN_RELAY_PH_DOWN   16  // CH4: Pompa Peristaltik pH Down (pH-)
+#define PIN_RELAY_PH_UP     17  // CH5: Pompa Peristaltik pH Up (pH+)
+#define PIN_RELAY_REFILL    5   // CH6: Pompa Refill Air Baku
+#define PIN_PILOT_HIJAU     23  // CH7: Pilot Lamp Hijau (Optimal)
+#define PIN_PILOT_KUNING    14  // CH8: Pilot Lamp Kuning (Warning / Dosing)
+#define PIN_PILOT_MERAH     12  // Relay cadangan / CH tambahan: Pilot Lamp Merah (Air Kurang / Kritis)
 
-DHT dht(PIN_DHT, DHTTYPE);
+#define RELAY_AKTIF_HIGH false  // Sebagian besar modul relay 8-ch aktif-LOW; ubah ke true jika aktif-HIGH
+
+// ---------------- Konstanta Kalibrasi 3 Titik pH H-101 ----------------
+// TODO KALIBRASI: Catat nilai rata-rata ADC (0-4095) saat probe dicelup ke
+// larutan buffer standar pH 4.00, 6.86, dan 9.18 (bilas dengan akuades tiap pindah).
+const float PH_ADC_400 = 3050.0; // placeholder ADC pada buffer pH 4.00
+const float PH_ADC_686 = 2520.0; // placeholder ADC pada buffer pH 6.86
+const float PH_ADC_918 = 2050.0; // placeholder ADC pada buffer pH 9.18
+
+// ---------------- Konstanta Pulsa Pengaman Aktuator ----------------
+// TODO KALIBRASI: Ukur debit pompa peristaltik (ml/detik) lalu sesuaikan.
+const unsigned long DOSING_PULSA_MS = 3000;  // Hard cap pulsa nutrisi / pH (3 detik)
+const unsigned long REFILL_PULSA_MS = 5000;  // Hard cap pulsa pompa refill air (5 detik)
+const unsigned long CMD_TIMEOUT     = 15UL * 60UL * 1000UL; // Fail-safe 15 menit
+
+LiquidCrystal_I2C lcd(0x27, 16, 2); // Ubah ke 0x3F jika alamat I2C LCD berbeda
 WiFiClient espClient;
 PubSubClient mqtt(espClient);
-
-#if USE_OLED
-Adafruit_SSD1306 oled(128, 64, &Wire, -1);
+#if USE_DHT
+DHT dht(PIN_DHT, DHTTYPE);
 #endif
 
-// ---------------- State aktuator ----------------
-bool kipasOn = false, pompaOn = false, buzzerOn = false;
-unsigned long lastCmdKipas = 0, lastCmdPompa = 0, lastCmdBuzzer = 0;
-const unsigned long CMD_TIMEOUT = 15UL * 60UL * 1000UL; // 15 menit fail-safe
+// ---------------- State Aktuator & Pulsa ----------------
+struct PulsaPompa {
+  int pin;
+  bool aktif;
+  unsigned long mulaiMs;
+  unsigned long durasiMs;
+  const char* nama;
+};
 
-// State pompa dosing nutrisi: bekerja sebagai pulsa, bukan mode ON/OFF biasa.
-bool dosingAktif = false;
-unsigned long dosingMulaiMs = 0;
+PulsaPompa pompaAbA    = {PIN_RELAY_AB_A,    false, 0, DOSING_PULSA_MS, "AB_Mix_A"};
+PulsaPompa pompaAbB    = {PIN_RELAY_AB_B,    false, 0, DOSING_PULSA_MS, "AB_Mix_B"};
+PulsaPompa pompaPhDown = {PIN_RELAY_PH_DOWN, false, 0, DOSING_PULSA_MS, "pH_Down"};
+PulsaPompa pompaPhUp   = {PIN_RELAY_PH_UP,   false, 0, DOSING_PULSA_MS, "pH_Up"};
+PulsaPompa pompaRefill = {PIN_RELAY_REFILL,  false, 0, REFILL_PULSA_MS, "Refill_Air"};
 
-unsigned long lastBaca = 0, lastPublish = 0;
-const unsigned long INTERVAL_BACA    = 1000;
+bool sirkulasiOn = true; // Sirkulasi closed-loop default aktif saat tandon aman
+bool pilotHijau = false, pilotKuning = false, pilotMerah = false;
+unsigned long lastCmdSirkulasi = 0, lastCmdPilot = 0;
+
+// ---------------- State Sensor & HMI ----------------
+unsigned long lastBaca = 0, lastPublish = 0, lastBtnMs = 0;
+const unsigned long INTERVAL_BACA    = 1500;
 const unsigned long INTERVAL_PUBLISH = 5000;
 
 float suhu = NAN, hum = NAN;
 long  jarakCm = -1;
-float phValue = 0, tdsValue = 0;
+float phValue = 0.0, tdsValue = 0.0;
+String lastPredLabel = "Menunggu";
+float  lastPredConf  = 0.0;
 
-// ---------------- Util sensor ----------------
-long bacaJarakCm() {
-  digitalWrite(PIN_TRIG, LOW);  delayMicroseconds(2);
-  digitalWrite(PIN_TRIG, HIGH); delayMicroseconds(10);
-  digitalWrite(PIN_TRIG, LOW);
-  long durasi = pulseIn(PIN_ECHO, HIGH, 30000); // timeout 30 ms
-  if (durasi == 0) return -1; // dianggap error / tidak ada pantulan
-  return durasi * 0.034 / 2;
-}
+int lcdHalaman = 0;
+const int TOTAL_HALAMAN_LCD = 4;
 
-float bacaRataAdc(int pin, int n = 16) {
-  long total = 0;
-  for (int i = 0; i < n; i++) { total += analogRead(pin); delay(2); }
-  return (float)total / n;
-}
-
-float adcKePh(float adc) {
-  // TODO KALIBRASI: dua konstanta ini WAJIB diganti hasil kalibrasi probe-mu
-  // sendiri pakai larutan buffer pH 4 dan pH 7. Caranya (lihat README):
-  //  1) celup probe ke buffer pH 7, catat nilai adc1
-  //  2) celup probe ke buffer pH 4, catat nilai adc2
-  //  3) hitung m = (4 - 7) / (adc2 - adc1); c = 7 - m * adc1
-  const float m = -0.0140; // placeholder, BUKAN hasil kalibrasi asli
-  const float c = 21.34;   // placeholder, BUKAN hasil kalibrasi asli
-  return m * adc + c;
-}
-
-float adcKePpm(float adc) {
-  // TODO KALIBRASI: sesuaikan dengan hasil kalibrasi larutan standar TDS
-  // (mis. larutan 342 ppm / 500 ppm). Rumus di bawah rumus umum modul
-  // DFRobot-like, dipakai sebagai titik awal sebelum dikalibrasi ulang.
-  float tegangan = adc * 3.3 / 4095.0;
-  float ppm = (133.42 * tegangan * tegangan * tegangan
-               - 255.86 * tegangan * tegangan
-               + 857.39 * tegangan) * 0.5;
-  return ppm;
-}
-
+// ---------------- Helper Aktuator ----------------
 void pasangRelay(int pin, bool nyala) {
   digitalWrite(pin, (nyala == RELAY_AKTIF_HIGH) ? HIGH : LOW);
 }
 
-// ---------------- MQTT callback ----------------
+void picuPulsa(PulsaPompa &p) {
+  if (!p.aktif) {
+    p.aktif = true;
+    p.mulaiMs = millis();
+    pasangRelay(p.pin, true);
+    Serial.println(String("[PULSA] ") + p.nama + " mulai (" + p.durasiMs + " ms)");
+  }
+}
+
+void kelolaPulsa(PulsaPompa &p) {
+  if (p.aktif && millis() - p.mulaiMs >= p.durasiMs) {
+    p.aktif = false;
+    pasangRelay(p.pin, false);
+    Serial.println(String("[PULSA] ") + p.nama + " selesai -> OFF");
+  }
+}
+
+void hentikanSemuaDosing() {
+  PulsaPompa* daftar[] = {&pompaAbA, &pompaAbB, &pompaPhDown, &pompaPhUp, &pompaRefill};
+  for (PulsaPompa* p : daftar) {
+    p->aktif = false;
+    pasangRelay(p->pin, false);
+  }
+  Serial.println("[SAFETY] Semua pulsa dosing/refill dihentikan");
+}
+
+// ---------------- Pembacaan Sensor & Isolasi Listrik ----------------
+long bacaJarakCm() {
+  digitalWrite(PIN_TRIG, LOW);  delayMicroseconds(2);
+  digitalWrite(PIN_TRIG, HIGH); delayMicroseconds(10);
+  digitalWrite(PIN_TRIG, LOW);
+  long durasi = pulseIn(PIN_ECHO, HIGH, 30000);
+  if (durasi == 0) return -1;
+  return durasi * 0.034 / 2;
+}
+
+float bacaRataAdc(int pin, int n = 20) {
+  long total = 0;
+  for (int i = 0; i < n; i++) {
+    total += analogRead(pin);
+    delay(3);
+  }
+  return (float)total / n;
+}
+
+float adcKePh3Titik(float adc) {
+  // Interpolasi linear sepotong-sepotong 3 titik buffer (4.00, 6.86, 9.18)
+  // Menangani arah kurva menaik maupun menurun tergantung modul pengkondisi sinyal
+  bool menurun = (PH_ADC_400 > PH_ADC_918);
+  bool diSegmenAsam = menurun ? (adc >= PH_ADC_686) : (adc <= PH_ADC_686);
+
+  float ph;
+  if (diSegmenAsam) {
+    float span = PH_ADC_400 - PH_ADC_686;
+    if (abs(span) < 1.0) return 6.86;
+    ph = 6.86 + (adc - PH_ADC_686) * (4.00 - 6.86) / span;
+  } else {
+    float span = PH_ADC_918 - PH_ADC_686;
+    if (abs(span) < 1.0) return 6.86;
+    ph = 6.86 + (adc - PH_ADC_686) * (9.18 - 6.86) / span;
+  }
+  if (ph < 0.0) ph = 0.0;
+  if (ph > 14.0) ph = 14.0;
+  return ph;
+}
+
+float adcKePpm(float adc) {
+  // Rumus standar konversi ADC -> tegangan -> TDS/PPM (kalibrasi ulang dengan larutan standar)
+  float tegangan = adc * 3.3 / 4095.0;
+  float kompensasiSuhu = (!isnan(suhu)) ? (1.0 + 0.02 * (suhu - 25.0)) : 1.0;
+  float vKomp = tegangan / kompensasiSuhu;
+  float ppm = (133.42 * vKomp * vKomp * vKomp
+               - 255.86 * vKomp * vKomp
+               + 857.39 * vKomp) * 0.5;
+  return (ppm < 0.0) ? 0.0 : ppm;
+}
+
+void bacaSensorTerisolasi() {
+#if USE_DHT
+  float h = dht.readHumidity();
+  float t = dht.readTemperature();
+  if (!isnan(h) && !isnan(t)) {
+    hum = h;
+    suhu = t;
+  }
+#endif
+
+  jarakCm = bacaJarakCm();
+
+  // LANGKAH 1: Matikan daya modul TDS agar tidak ada ground loop saat membaca pH H-101
+  digitalWrite(PIN_TDS_PWR, LOW);
+  delay(80); // waktu tunggu stabilisasi tegangan air & probe BNC
+  phValue = adcKePh3Titik(bacaRataAdc(PIN_PH));
+
+  // LANGKAH 2: Nyalakan modul TDS untuk membaca konsentrasi nutrisi, lalu matikan lagi
+  digitalWrite(PIN_TDS_PWR, HIGH);
+  delay(80);
+  tdsValue = adcKePpm(bacaRataAdc(PIN_TDS));
+  digitalWrite(PIN_TDS_PWR, LOW);
+}
+
+// ---------------- Helper Parsing JSON Ringan & MQTT Callback ----------------
+String ambilJsonNilai(const String& json, const char* key) {
+  String pola = String("\"") + key + "\"";
+  int idx = json.indexOf(pola);
+  if (idx < 0) return "";
+  int colon = json.indexOf(':', idx + pola.length());
+  if (colon < 0) return "";
+  int q1 = json.indexOf('"', colon + 1);
+  if (q1 < 0) return "";
+  int q2 = json.indexOf('"', q1 + 1);
+  if (q2 <= q1) return "";
+  return json.substring(q1 + 1, q2);
+}
+
 void onMqttMessage(char* topic, byte* payload, unsigned int len) {
   String t = String(topic);
-  String p; for (unsigned int i = 0; i < len; i++) p += (char)payload[i];
-  p.trim(); p.toUpperCase();
+  if (t != TOPIC_CONTROL_CMD) return;
+
+  String p;
+  p.reserve(len + 1);
+  for (unsigned int i = 0; i < len; i++) p += (char)payload[i];
+  p.trim();
   unsigned long now = millis();
 
-  if (t == TOPIC_CMD_KIPAS) {
-    if (p == "ON")  { kipasOn = true;  lastCmdKipas = now; }
-    if (p == "OFF") { kipasOn = false; lastCmdKipas = now; }
-  } else if (t == TOPIC_CMD_POMPA) {
-    if (p == "ON")  { pompaOn = true;  lastCmdPompa = now; }
-    if (p == "OFF") { pompaOn = false; lastCmdPompa = now; }
-  } else if (t == TOPIC_CMD_BUZZER) {
-    if (p == "ON")  { buzzerOn = true;  lastCmdBuzzer = now; }
-    if (p == "OFF") { buzzerOn = false; lastCmdBuzzer = now; }
-  } else if (t == TOPIC_CMD_DOSING) {
-    if (p == "PULSE" && !dosingAktif) {
-      dosingAktif = true;
-      dosingMulaiMs = now;
-      Serial.println("[DOSING] pulsa dimulai (" + String(DOSING_PULSA_MS) + " ms)");
-    }
-    // perintah PULSE diabaikan kalau sedang dosing -- mencegah perintah
-    // bertubi-tubi memperpanjang durasi pulsa di luar batas aman.
-  }
-  Serial.println("[MQTT] perintah diterima: " + t + " = " + p);
+  String lbl = ambilJsonNilai(p, "label");
+  if (lbl.length() > 0) lastPredLabel = lbl;
+
+  String vSirk = ambilJsonNilai(p, "sirkulasi");
+  if (vSirk == "ON")  { sirkulasiOn = true;  lastCmdSirkulasi = now; }
+  if (vSirk == "OFF") { sirkulasiOn = false; lastCmdSirkulasi = now; }
+
+  if (ambilJsonNilai(p, "ab_a") == "PULSE")    picuPulsa(pompaAbA);
+  if (ambilJsonNilai(p, "ab_b") == "PULSE")    picuPulsa(pompaAbB);
+  if (ambilJsonNilai(p, "ph_down") == "PULSE") picuPulsa(pompaPhDown);
+  if (ambilJsonNilai(p, "ph_up") == "PULSE")   picuPulsa(pompaPhUp);
+  if (ambilJsonNilai(p, "refill") == "PULSE" && jarakCm >= 0) picuPulsa(pompaRefill);
+
+  String vH = ambilJsonNilai(p, "pilot_hijau");
+  String vK = ambilJsonNilai(p, "pilot_kuning");
+  String vM = ambilJsonNilai(p, "pilot_merah");
+  if (vH.length() > 0) { pilotHijau = (vH == "ON");   lastCmdPilot = now; }
+  if (vK.length() > 0) { pilotKuning = (vK == "ON");  lastCmdPilot = now; }
+  if (vM.length() > 0) { pilotMerah = (vM == "ON");   lastCmdPilot = now; }
 }
 
 void sambungUlangMqtt() {
   if (mqtt.connected()) return;
   String cid = "esp32_" + String((uint32_t)ESP.getEfuseMac(), HEX);
   if (mqtt.connect(cid.c_str(), NULL, NULL, TOPIC_STATUS.c_str(), 1, true, "offline")) {
-    mqtt.subscribe(TOPIC_CMD_KIPAS.c_str());
-    mqtt.subscribe(TOPIC_CMD_POMPA.c_str());
-    mqtt.subscribe(TOPIC_CMD_BUZZER.c_str());
-    mqtt.subscribe(TOPIC_CMD_DOSING.c_str());
+    // Subscribe topik perintah aktuator dengan QoS 1
+    mqtt.subscribe(TOPIC_CONTROL_CMD, 1);
     mqtt.publish(TOPIC_STATUS.c_str(), "online", true);
-    Serial.println("[MQTT] tersambung ke broker");
+    Serial.println("[MQTT] tersambung ke broker (subscribe QoS 1)");
   }
 }
 
-void failSafeTimeout() {
+void terapkanPengamanLokal() {
+  // Pengaman perangkat keras saat sensor ultrasonik error atau koneksi lama terputus
+  if (jarakCm < 0) {
+    sirkulasiOn = false;
+    pompaRefill.aktif = false;
+    pasangRelay(pompaRefill.pin, false);
+  }
   unsigned long now = millis();
-  if (kipasOn  && now - lastCmdKipas  > CMD_TIMEOUT) kipasOn = false;
-  if (pompaOn  && now - lastCmdPompa  > CMD_TIMEOUT) pompaOn = false;
-  if (buzzerOn && now - lastCmdBuzzer > CMD_TIMEOUT) buzzerOn = false;
-}
-
-void bacaSensor() {
-  float h = dht.readHumidity();
-  float t = dht.readTemperature();
-  if (!isnan(h) && !isnan(t)) { hum = h; suhu = t; }
-  // kalau gagal baca, suhu/hum lama dipertahankan (lihat catatan Bagian 8.2 laporan asal)
-
-  jarakCm  = bacaJarakCm();
-  phValue  = adcKePh(bacaRataAdc(PIN_PH));
-  tdsValue = adcKePpm(bacaRataAdc(PIN_TDS));
-}
-
-void terapkanPengaman() {
-  // Pengaman lokal: paksa pompa mati jika sensor air error, supaya tidak
-  // ada keputusan yang salah walau koneksi ke predict_service.py terputus.
-  if (jarakCm < 0) pompaOn = false;
-}
-
-void kelolaDosing() {
-  // Hard safety cap: pulsa dosing TIDAK PERNAH melebihi DOSING_PULSA_MS,
-  // apa pun yang terjadi di sisi Python/jaringan. Non-blocking (pakai
-  // millis(), bukan delay()) supaya loop() tetap responsif.
-  if (dosingAktif && millis() - dosingMulaiMs >= DOSING_PULSA_MS) {
-    dosingAktif = false;
-    Serial.println("[DOSING] pulsa selesai, pompa dosing dimatikan");
+  if (lastCmdPilot > 0 && now - lastCmdPilot > CMD_TIMEOUT) {
+    pilotHijau = false;
+    pilotKuning = true; // tanda koneksi/prediksi idle lama
+    pilotMerah = false;
   }
 }
 
-void gerakkanAktuator() {
-  pasangRelay(PIN_RELAY_KIPAS, kipasOn);
-  pasangRelay(PIN_RELAY_POMPA, pompaOn);
-  pasangRelay(PIN_RELAY_DOSING, dosingAktif);
-  digitalWrite(PIN_BUZZER, buzzerOn ? HIGH : LOW);
+void perbaruiOutputStatis() {
+  pasangRelay(PIN_RELAY_SIRKULASI, sirkulasiOn);
+  pasangRelay(PIN_PILOT_HIJAU, pilotHijau);
+  pasangRelay(PIN_PILOT_KUNING, pilotKuning);
+  pasangRelay(PIN_PILOT_MERAH, pilotMerah);
 }
 
-void tampilkanOled() {
-#if USE_OLED
-  oled.clearDisplay();
-  oled.setCursor(0, 0);
-  oled.printf("Suhu:%.1fC Hum:%.0f%%\n", suhu, hum);
-  oled.printf("Air : %ld cm\n", jarakCm);
-  oled.printf("pH  : %.2f\n", phValue);
-  oled.printf("PPM : %.0f\n", tdsValue);
-  oled.printf("K:%d P:%d B:%d D:%d\n", kipasOn, pompaOn, buzzerOn, dosingAktif);
-  oled.printf("WiFi:%d MQTT:%d\n", WiFi.status() == WL_CONNECTED, mqtt.connected());
-  oled.display();
-#endif
+// ---------------- HMI LCD 16x2 & Tombol ----------------
+void tampilkanLcd() {
+  lcd.clear();
+  if (lcdHalaman == 0) {
+    lcd.setCursor(0, 0);
+    lcd.print("pH:"); lcd.print(phValue, 2);
+    lcd.print(" PPM:"); lcd.print((int)tdsValue);
+    lcd.setCursor(0, 1);
+    lcd.print("Air:"); lcd.print(jarakCm); lcd.print("cm ");
+    lcd.print(lastPredLabel.substring(0, 6));
+  } else if (lcdHalaman == 1) {
+    lcd.setCursor(0, 0);
+    lcd.print("T:"); lcd.print(isnan(suhu) ? 0.0 : suhu, 1); lcd.print("C ");
+    lcd.print("H:"); lcd.print(isnan(hum) ? 0.0 : hum, 0); lcd.print("%");
+    lcd.setCursor(0, 1);
+    lcd.print("WiFi:"); lcd.print(WiFi.status() == WL_CONNECTED ? "OK" : "NO");
+    lcd.print(" MQTT:"); lcd.print(mqtt.connected() ? "OK" : "NO");
+  } else if (lcdHalaman == 2) {
+    lcd.setCursor(0, 0);
+    lcd.print("A:"); lcd.print(pompaAbA.aktif);
+    lcd.print(" B:"); lcd.print(pompaAbB.aktif);
+    lcd.print(" -:"); lcd.print(pompaPhDown.aktif);
+    lcd.print(" +:"); lcd.print(pompaPhUp.aktif);
+    lcd.setCursor(0, 1);
+    lcd.print("Rf:"); lcd.print(pompaRefill.aktif);
+    lcd.print(" Sr:"); lcd.print(sirkulasiOn);
+    lcd.print(" L:");
+    lcd.print(pilotHijau ? "H" : (pilotKuning ? "K" : (pilotMerah ? "M" : "-")));
+  } else {
+    lcd.setCursor(0, 0);
+    lcd.print("Kal pH 3-Titik:");
+    lcd.setCursor(0, 1);
+    lcd.print("4.00 / 6.86 /9.18");
+  }
+}
+
+void cekTombolPanel() {
+  if (millis() - lastBtnMs < 220) return;
+
+  if (digitalRead(PIN_BTN_UP) == LOW || digitalRead(PIN_BTN_SET) == LOW) {
+    lastBtnMs = millis();
+    lcdHalaman = (lcdHalaman + 1) % TOTAL_HALAMAN_LCD;
+    tampilkanLcd();
+  } else if (digitalRead(PIN_BTN_DOWN) == LOW) {
+    lastBtnMs = millis();
+    lcdHalaman = (lcdHalaman - 1 + TOTAL_HALAMAN_LCD) % TOTAL_HALAMAN_LCD;
+    tampilkanLcd();
+  } else if (digitalRead(PIN_BTN_RST) == LOW) {
+    lastBtnMs = millis();
+    hentikanSemuaDosing();
+    lcdHalaman = 0;
+    tampilkanLcd();
+  }
 }
 
 void cetakSerial() {
   Serial.printf(
-    "Suhu=%.1f Hum=%.0f Jarak=%ld pH=%.2f PPM=%.0f | Kipas=%d Pompa=%d Buzzer=%d Dosing=%d | WiFi=%d MQTT=%d\n",
-    suhu, hum, jarakCm, phValue, tdsValue, kipasOn, pompaOn, buzzerOn, dosingAktif,
-    WiFi.status() == WL_CONNECTED, mqtt.connected());
+    "pH=%.2f PPM=%.0f Jarak=%ld Suhu=%.1f Hum=%.0f | Sirk=%d A=%d B=%d pH-=%d pH+=%d Ref=%d | Pilot(H/K/M)=%d/%d/%d | Pred=%s | WiFi=%d MQTT=%d\n",
+    phValue, tdsValue, jarakCm, suhu, hum,
+    sirkulasiOn, pompaAbA.aktif, pompaAbB.aktif, pompaPhDown.aktif, pompaPhUp.aktif, pompaRefill.aktif,
+    pilotHijau, pilotKuning, pilotMerah,
+    lastPredLabel.c_str(), WiFi.status() == WL_CONNECTED, mqtt.connected());
 }
 
 void publikasikanTelemetry() {
@@ -254,14 +395,19 @@ void publikasikanTelemetry() {
   j += "\"jarak\":"+ (jarakCm < 0 ? String("null") : String(jarakCm)) + ",";
   j += "\"ph\":"   + String(phValue, 2) + ",";
   j += "\"ppm\":"  + String(tdsValue, 0) + ",";
-  j += "\"kipas\":"  + String(kipasOn  ? 1 : 0) + ",";
-  j += "\"pompa\":"  + String(pompaOn  ? 1 : 0) + ",";
-  j += "\"buzzer\":" + String(buzzerOn ? 1 : 0) + ",";
-  j += "\"dosing\":" + String(dosingAktif ? 1 : 0) + ",";
+  j += "\"sirkulasi\":" + String(sirkulasiOn ? 1 : 0) + ",";
+  j += "\"ab_a\":"      + String(pompaAbA.aktif ? 1 : 0) + ",";
+  j += "\"ab_b\":"      + String(pompaAbB.aktif ? 1 : 0) + ",";
+  j += "\"ph_down\":"   + String(pompaPhDown.aktif ? 1 : 0) + ",";
+  j += "\"ph_up\":"     + String(pompaPhUp.aktif ? 1 : 0) + ",";
+  j += "\"refill\":"    + String(pompaRefill.aktif ? 1 : 0) + ",";
+  j += "\"pilot_hijau\":"  + String(pilotHijau ? 1 : 0) + ",";
+  j += "\"pilot_kuning\":" + String(pilotKuning ? 1 : 0) + ",";
+  j += "\"pilot_merah\":"  + String(pilotMerah ? 1 : 0) + ",";
   j += "\"rssi\":"   + String(WiFi.RSSI()) + ",";
   j += "\"uptime\":" + String(millis() / 1000);
   j += "}";
-  mqtt.publish(TOPIC_TELEMETRY.c_str(), j.c_str());
+  mqtt.publish(TOPIC_SENSOR_DATA, j.c_str()); // QoS 0 default PubSubClient
 }
 
 void setup() {
@@ -269,42 +415,43 @@ void setup() {
 
   pinMode(PIN_TRIG, OUTPUT);
   pinMode(PIN_ECHO, INPUT);
-  pinMode(PIN_RELAY_KIPAS, OUTPUT);
-  pinMode(PIN_RELAY_POMPA, OUTPUT);
-  pinMode(PIN_BUZZER, OUTPUT);
-  pinMode(PIN_RELAY_DOSING, OUTPUT);
-  pasangRelay(PIN_RELAY_KIPAS, false);
-  pasangRelay(PIN_RELAY_POMPA, false);
-  pasangRelay(PIN_RELAY_DOSING, false);
-  digitalWrite(PIN_BUZZER, LOW);
+  pinMode(PIN_TDS_PWR, OUTPUT);
+  digitalWrite(PIN_TDS_PWR, LOW);
+
+  pinMode(PIN_BTN_SET, INPUT);
+  pinMode(PIN_BTN_UP, INPUT);
+  pinMode(PIN_BTN_DOWN, INPUT);
+  pinMode(PIN_BTN_RST, INPUT_PULLUP);
+
+  int relayPins[] = {
+    PIN_RELAY_SIRKULASI, PIN_RELAY_AB_A, PIN_RELAY_AB_B,
+    PIN_RELAY_PH_DOWN, PIN_RELAY_PH_UP, PIN_RELAY_REFILL,
+    PIN_PILOT_HIJAU, PIN_PILOT_KUNING, PIN_PILOT_MERAH
+  };
+  for (int pin : relayPins) {
+    pinMode(pin, OUTPUT);
+    pasangRelay(pin, false);
+  }
+  pasangRelay(PIN_RELAY_SIRKULASI, sirkulasiOn);
 
   analogReadResolution(12);
   analogSetAttenuation(ADC_11db);
 
+#if USE_DHT
   dht.begin();
-  Wire.begin(PIN_SDA, PIN_SCL);
-
-#if USE_OLED
-  oled.begin(SSD1306_SWITCHCAPVCC, 0x3C);
-  oled.clearDisplay();
-  oled.setTextColor(SSD1306_WHITE);
-  oled.setTextSize(1);
-  oled.setCursor(0, 0);
-  oled.println("Smart Hydroponics ML");
-  oled.println("Menyambungkan WiFi...");
-  oled.display();
 #endif
+  Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL);
+  lcd.init();
+  lcd.backlight();
+  lcd.setCursor(0, 0);
+  lcd.print("SmartHydro AIoT");
+  lcd.setCursor(0, 1);
+  lcd.print("Menyambung WiFi");
 
-  TOPIC_PREFIX     = String("hidroponik/") + ID_PERANGKAT + "/";
-  TOPIC_TELEMETRY  = TOPIC_PREFIX + "telemetry";
-  TOPIC_STATUS     = TOPIC_PREFIX + "status";
-  TOPIC_PRED       = TOPIC_PREFIX + "prediksi";
-  TOPIC_CMD_KIPAS  = TOPIC_PREFIX + "cmd/kipas";
-  TOPIC_CMD_POMPA  = TOPIC_PREFIX + "cmd/pompa";
-  TOPIC_CMD_BUZZER = TOPIC_PREFIX + "cmd/buzzer";
-  TOPIC_CMD_DOSING = TOPIC_PREFIX + "cmd/dosing";
+  TOPIC_STATUS = String("hidroponik/") + ID_PERANGKAT + "/status";
 
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  mqtt.setBufferSize(512); // cukup menampung payload JSON hidroponik/control/cmd
   mqtt.setServer(MQTT_HOST, MQTT_PORT);
   mqtt.setCallback(onMqttMessage);
 }
@@ -314,20 +461,21 @@ void loop() {
   sambungUlangMqtt();
   mqtt.loop();
 
+  // Kelola hard-cap durasi pulsa setiap putaran loop agar presisi
+  kelolaPulsa(pompaAbA);
+  kelolaPulsa(pompaAbB);
+  kelolaPulsa(pompaPhDown);
+  kelolaPulsa(pompaPhUp);
+  kelolaPulsa(pompaRefill);
+  cekTombolPanel();
+
   unsigned long now = millis();
-
-  // Dicek tiap putaran loop (bukan cuma tiap 1 detik) supaya pulsa dosing
-  // dipotong setepat mungkin begitu DOSING_PULSA_MS tercapai.
-  kelolaDosing();
-  pasangRelay(PIN_RELAY_DOSING, dosingAktif);
-
   if (now - lastBaca >= INTERVAL_BACA) {
     lastBaca = now;
-    bacaSensor();
-    failSafeTimeout();
-    terapkanPengaman();
-    gerakkanAktuator();
-    tampilkanOled();
+    bacaSensorTerisolasi();
+    terapkanPengamanLokal();
+    perbaruiOutputStatis();
+    tampilkanLcd();
     cetakSerial();
   }
   if (now - lastPublish >= INTERVAL_PUBLISH) {

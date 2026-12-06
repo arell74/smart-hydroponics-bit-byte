@@ -24,6 +24,7 @@ import pandas as pd
 import paho.mqtt.client as mqtt
 import plotly.express as px
 import plotly.graph_objects as go
+import requests
 import streamlit as st
 
 try:
@@ -158,6 +159,10 @@ def init_session_state():
         "trend_metric": "Semua (Normalisasi)",
         "trend_minutes": 15,
         "active_menu": "monitoring",
+        "ai_messages": [],
+        "ai_provider": "Gemini API",
+        "ollama_url": str(get_config("OLLAMA_URL", "http://localhost:11434")),
+        "ollama_model": str(get_config("OLLAMA_MODEL", "llama3.2")),
     }
     for key, val in defaults.items():
         if key not in st.session_state:
@@ -1262,6 +1267,7 @@ with st.sidebar:
         ("monitoring", "🏠  Ringkasan & Monitoring"),
         ("uji_ml", "🤖  Uji Prediksi AI/ML"),
         ("tabel_export", "📊  Tabel Data & Export"),
+        ("ai_assistant", "💬  AI Assistant (LLM)"),
     ]
     for nav_id, nav_label in nav_items:
         is_active = st.session_state.active_menu == nav_id
@@ -1341,6 +1347,7 @@ with top_l:
         "monitoring": "Ringkasan & Pemantauan Real-Time",
         "uji_ml": "Uji Prediksi Model AI/ML (Input Form)",
         "tabel_export": "Tabel Riwayat Lengkap & Export Data",
+        "ai_assistant": "AI Assistant Agronomi (Gemini / Ollama)",
     }.get(st.session_state.active_menu, "Ringkasan")
     st.caption(f"🌱 Smart Hydroponics AIoT · **{judul_halaman}**")
 with top_b1:
@@ -1533,3 +1540,177 @@ elif st.session_state.active_menu == "tabel_export":
                         plot_bgcolor="rgba(0,0,0,0)",
                     )
                     st.plotly_chart(fig_bar, width="stretch")
+
+
+elif st.session_state.active_menu == "ai_assistant":
+    def bangun_konteks_ai():
+        """Menyusun konteks faktual dari sensor aktual, prediksi ML, dan ringkasan historis."""
+        df_ctx = get_history_df(simulasi, S)
+        if not simulasi:
+            with S.lock:
+                d_cur = dict(S.last) if S.last else None
+                p_cur = dict(S.pred) if S.pred else None
+        else:
+            d_cur = dict(st.session_state.sim_hist[-1]) if st.session_state.sim_hist else None
+            p_cur = dict(st.session_state.sim_last_pred) if st.session_state.sim_last_pred else None
+
+        baris = [
+            "Sistem: Smart Hydroponics AIoT Selada (Target pH 5.5-6.2, TDS 560-840 PPM, Jarak air normal < 190 cm)."
+        ]
+        if d_cur:
+            baris.append(
+                f"Pembacaan sensor aktual: Suhu={d_cur.get('suhu')}°C, Kelembapan={d_cur.get('hum')}%, "
+                f"Jarak Air={d_cur.get('jarak')} cm, pH={d_cur.get('ph')}, PPM={d_cur.get('ppm')}."
+            )
+        else:
+            baris.append("Pembacaan sensor aktual: BELUM ADA DATA MASUK.")
+
+        if p_cur:
+            conf_v = p_cur.get("confidence")
+            conf_str = f"{conf_v * 100:.1f}%" if conf_v is not None else "-"
+            baris.append(
+                f"Prediksi Model ML: Label={p_cur.get('label')}, Confidence={conf_str}, "
+                f"Alasan/Aksi={p_cur.get('dosing_alasan', '-')}."
+            )
+        else:
+            baris.append("Prediksi Model ML: BELUM TERSEDIA.")
+
+        if not df_ctx.empty:
+            ringkas = []
+            for col in ["ph", "ppm", "jarak", "suhu"]:
+                if col in df_ctx.columns and df_ctx[col].notna().any():
+                    s = pd.to_numeric(df_ctx[col], errors="coerce").dropna()
+                    if not s.empty:
+                        ringkas.append(f"{col}(min={s.min():.2f}, avg={s.mean():.2f}, max={s.max():.2f})")
+            dist = (
+                df_ctx["pred_label"].value_counts().to_dict()
+                if "pred_label" in df_ctx.columns
+                else {}
+            )
+            baris.append(f"Ringkasan historis ({len(df_ctx)} data): {', '.join(ringkas)} | Distribusi label: {dist}")
+        return "\n".join(baris)
+
+    def panggil_llm(pertanyaan, konteks, provider, api_key, ollama_url, ollama_model):
+        """Memanggil Gemini API atau Ollama lokal dengan batas keamanan anti-halusinasi."""
+        system_msg = (
+            "Anda adalah AI Assistant agronomi untuk proyek Smart Hydroponics Selada (Bit&Byte). "
+            "Jawab dalam Bahasa Indonesia yang jelas, ringkas, dan praktis. "
+            "ATURAN WAJIB: Gunakan HANYA angka sensor, label prediksi ML, dan ringkasan historis dari "
+            "KONTEKS AKTUAL di bawah. DILARANG mengarang angka sensor atau prediksi yang tidak ada di konteks. "
+            "Jika data belum tersedia, sampaikan secara jujur.\n\n"
+            f"KONTEKS AKTUAL:\n{konteks}"
+        )
+        if provider == "Gemini API":
+            if not api_key:
+                return None, "GEMINI_API_KEY belum diisi (atur di .env / st.secrets atau masukkan di kolom kunci sementara)."
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={api_key}"
+            payload = {
+                "system_instruction": {"parts": [{"text": system_msg}]},
+                "contents": [{"role": "user", "parts": [{"text": pertanyaan}]}],
+            }
+            resp = requests.post(url, json=payload, timeout=20)
+            if resp.status_code != 200:
+                return None, f"Gemini API mengembalikan status {resp.status_code}: {resp.text[:200]}"
+            data = resp.json()
+            teks = data["candidates"][0]["content"]["parts"][0]["text"]
+            return teks, None
+
+        # Ollama Lokal
+        url = ollama_url.rstrip("/") + "/api/chat"
+        payload = {
+            "model": ollama_model,
+            "stream": False,
+            "messages": [
+                {"role": "system", "content": system_msg},
+                {"role": "user", "content": pertanyaan},
+            ],
+        }
+        resp = requests.post(url, json=payload, timeout=30)
+        if resp.status_code != 200:
+            return None, f"Ollama mengembalikan status {resp.status_code}: {resp.text[:200]}"
+        data = resp.json()
+        return data.get("message", {}).get("content", ""), None
+
+    with st.container(border=True):
+        st.subheader("💬 AI Assistant Agronomi (Gemini API / Ollama)")
+        st.caption(
+            "Tanyakan kondisi larutan nutrisi selada atau hasil prediksi ML dalam bahasa alami. "
+            "Jika layanan LLM/internet mati, sistem inti ML & aktuator tetap berjalan normal."
+        )
+
+        col_p1, col_p2 = st.columns([1.0, 1.4])
+        provider = col_p1.radio(
+            "Penyedia LLM",
+            ["Gemini API", "Ollama (Lokal)"],
+            horizontal=True,
+            key="ai_provider",
+        )
+        env_gemini_key = str(get_config("GEMINI_API_KEY", ""))
+        temp_api_key = ""
+        if provider == "Gemini API":
+            if env_gemini_key:
+                col_p2.success("GEMINI_API_KEY terbaca dari `.env` / `st.secrets`.")
+                temp_api_key = env_gemini_key
+            else:
+                temp_api_key = col_p2.text_input(
+                    "GEMINI_API_KEY sementara (opsional, tidak disimpan ke file)",
+                    type="password",
+                    placeholder="Atau isi GEMINI_API_KEY di .env / st.secrets",
+                )
+        else:
+            o_c1, o_c2 = col_p2.columns(2)
+            st.session_state.ollama_url = o_c1.text_input("URL Ollama", value=st.session_state.ollama_url)
+            st.session_state.ollama_model = o_c2.text_input("Model Ollama", value=st.session_state.ollama_model)
+
+        konteks_sekarang = bangun_konteks_ai()
+        with st.expander("📋 Lihat Konteks Sensor & ML yang Dikirim ke LLM", expanded=False):
+            st.code(konteks_sekarang, language="text")
+
+    with st.container(border=True):
+        st.markdown("**Pertanyaan Cepat:**")
+        qp1, qp2, qp3, qp4 = st.columns(4)
+        quick_q = None
+        if qp1.button("Analisis kondisi saat ini", width="stretch"):
+            quick_q = "Bagaimana kondisi larutan hidroponik selada saat ini berdasarkan data sensor dan prediksi ML?"
+        if qp2.button("Apakah aman dosing?", width="stretch"):
+            quick_q = "Apakah aman melakukan dosing nutrisi atau koreksi pH sekarang? Jelaskan alasannya."
+        if qp3.button("Ringkas tren historis", width="stretch"):
+            quick_q = "Ringkas tren historis pH, PPM, dan jarak air tandon dari data yang tercatat."
+        if qp4.button("🗑️ Bersihkan Chat", width="stretch"):
+            st.session_state.ai_messages = []
+            st.rerun()
+
+        with st.form("form_ai_assistant", clear_on_submit=True):
+            prompt_in = st.text_input(
+                "Tulis pertanyaan Anda tentang kondisi hidroponik selada...",
+                placeholder="Contoh: Kenapa statusnya Perlu_Nutrisi dan apa tindakan yang disarankan?",
+            )
+            kirim_ai = st.form_submit_button("Kirim Pertanyaan", type="primary", width="stretch")
+
+        pertanyaan_final = quick_q or (prompt_in.strip() if kirim_ai and prompt_in.strip() else None)
+        if pertanyaan_final:
+            st.session_state.ai_messages.append({"role": "user", "content": pertanyaan_final})
+            try:
+                jawaban, err = panggil_llm(
+                    pertanyaan_final,
+                    konteks_sekarang,
+                    provider,
+                    temp_api_key,
+                    st.session_state.ollama_url,
+                    st.session_state.ollama_model,
+                )
+            except Exception as exc:
+                jawaban, err = None, f"Koneksi ke {provider} gagal (offline/timeout): {exc}"
+
+            if err:
+                st.warning(f"⚠️ {err}")
+                st.session_state.ai_messages.append({
+                    "role": "assistant",
+                    "content": f"⚠️ Layanan AI tidak tersedia saat ini ({err}). Sistem pemantauan & prediksi ML tetap berjalan normal.",
+                })
+            else:
+                st.session_state.ai_messages.append({"role": "assistant", "content": jawaban})
+
+        for msg in st.session_state.ai_messages:
+            with st.chat_message(msg["role"]):
+                st.markdown(msg["content"])

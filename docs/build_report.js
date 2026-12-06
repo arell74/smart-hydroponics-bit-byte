@@ -1,13 +1,12 @@
 /*
   Membangun kerangka laporan akhir (.docx) sesuai tabel "Bagian" di
-  panduan Study Case Stage 3 - SIC Batch 8. Beberapa bagian sudah diisi
-  dari konteks proyek (tim, komponen, GPIO, dsb.), bagian yang perlu data
-  hasil pengujian/training ditandai [ISI SETELAH ...] supaya tim tinggal
-  melengkapi, bukan mulai dari nol.
+  panduan Study Case Stage 3 - SIC Batch 8. Disinkronkan dengan spesifikasi
+  hardware riil (Box Panel Custom, pH H-101, isolasi TDS/pH, LCD 16x2,
+  Relay 8-Channel, 3 Pilot Lamp, 4 kelas ML, QoS 0/1 MQTT, dan AI Assistant).
 */
 const {
   Document, Packer, Paragraph, TextRun, HeadingLevel, Table, TableRow,
-  TableCell, WidthType, ShadingType, AlignmentType, BorderStyle,
+  TableCell, WidthType, ShadingType, AlignmentType,
 } = require("docx");
 const fs = require("fs");
 
@@ -73,12 +72,12 @@ children.push(
     alignment: AlignmentType.CENTER, spacing: { after: 400 },
   }),
   new Paragraph({
-    children: [new TextRun({ text: "SMART HYDROPONICS AIoT - ML EDITION", bold: true, size: 32 })],
+    children: [new TextRun({ text: "SMART HYDROPONICS AIoT SYSTEM (SELADA / LETTUCE)", bold: true, size: 30 })],
     alignment: AlignmentType.CENTER, spacing: { after: 120 },
   }),
   new Paragraph({
     children: [new TextRun({
-      text: "Klasifikasi Kondisi Hidroponik Selada (Normal/Waspada/Kritis) Berbasis ESP32, Machine Learning, MQTT, dan Dashboard Python",
+      text: "Klasifikasi Kondisi Larutan & Otomasi Dosing Berbasis ESP32, Machine Learning, MQTT QoS 0/1, Dashboard Streamlit, dan AI Assistant",
       size: 22,
     })],
     alignment: AlignmentType.CENTER, spacing: { after: 400 },
@@ -112,28 +111,18 @@ children.push(
 children.push(
   h1("1. Latar Belakang Masalah"),
   p(
-    "Hidroponik adalah teknik budidaya tanaman tanpa tanah yang memanfaatkan larutan nutrisi " +
-    "sebagai sumber hara. Selada (Lactuca sativa) dipilih karena umur panennya singkat dan " +
-    "cocok untuk sistem hidroponik skala kecil, namun peka terhadap perubahan suhu, " +
-    "kelembapan, ketinggian air, pH, dan konsentrasi nutrisi (PPM) secara bersamaan."
+    "Hidroponik sirkulasi tertutup (closed-loop recirculating hydroponics) banyak digunakan untuk " +
+    "budidaya Selada (Lactuca sativa) karena umur panennya singkat dan efisien air. Namun, selada " +
+    "sangat peka terhadap kestabilan pH larutan (target ideal 5,5 - 6,2), kepekatan nutrisi (560 - 840 PPM), " +
+    "serta ketersediaan level air di tandon utama."
   ),
   p(
-    "Pemantauan manual terhadap kelima parameter ini membuat respons terlambat saat kondisi " +
-    "berubah, pekerjaan berulang yang melelahkan, dan tidak adanya data yang bisa dianalisis " +
-    "untuk memahami pola kondisi tanaman dari waktu ke waktu."
-  ),
-  p(
-    "Berbeda dari pendekatan rule-based (if-else ambang batas) yang umum dipakai pada sistem " +
-    "IoT konvensional, proyek ini menerapkan Machine Learning untuk MENGKLASIFIKASIKAN kondisi " +
-    "hidroponik ke dalam tiga kelas -- Normal, Waspada, dan Kritis -- berdasarkan pola gabungan " +
-    "kelima parameter sekaligus, sehingga keputusan aktuator (kipas, pompa, buzzer) dihasilkan " +
-    "dari hasil prediksi model, bukan logika ambang batas manual."
-  ),
-  p(
-    "Berdasarkan arahan dosen pembimbing, sistem juga dilengkapi DOSING NUTRISI OTOMATIS " +
-    "menggunakan pompa peristaltik: ketika konsentrasi nutrisi (PPM) terdeteksi terlalu rendah, " +
-    "sistem menambahkan larutan nutrisi AB ke tandon secara otomatis tanpa intervensi manual, " +
-    "dengan beberapa lapis pengaman untuk mencegah overdosis."
+    "Pemantauan manual membuat koreksi larutan terlambat, berisiko salah takar, dan tidak menghasilkan " +
+    "rekaman data historis yang bisa dianalisis. Berbeda dari pendekatan rule-based (if-else ambang batas) " +
+    "pada sistem IoT konvensional, proyek ini menerapkan Machine Learning untuk mengklasifikasikan kondisi " +
+    "larutan ke dalam 4 kelas operasional -- Optimal, Perlu_Nutrisi, Perlu_Koreksi_pH, dan Air_Kurang -- " +
+    "sehingga seluruh keputusan aktivasi Relay 8-Channel (pompa peristaltik AB Mix A, AB Mix B, pH-/pH+, " +
+    "pompa refill, dan 3 Pilot Lamp) murni berasal dari hasil prediksi model ML."
   ),
 );
 
@@ -141,50 +130,42 @@ children.push(
 children.push(
   h1("2. Tujuan Proyek"),
   h2("2.1 Masalah yang Diselesaikan"),
-  bullet("Bagaimana mengklasifikasikan kondisi hidroponik selada (suhu, kelembapan, level air, pH, PPM) secara otomatis menggunakan Machine Learning, bukan ambang batas manual?"),
-  bullet("Bagaimana menghubungkan sensor IoT sebagai input model untuk prediksi langsung (live prediction)?"),
-  bullet("Bagaimana memastikan aktuator (kipas, pompa, buzzer) merespons HASIL PREDIKSI model, bukan pembacaan sensor mentah?"),
-  bullet("Bagaimana mengotomasi koreksi konsentrasi nutrisi (PPM) memakai pompa dosing peristaltik tanpa risiko overdosis?"),
+  bullet("Bagaimana mengklasifikasikan kondisi larutan hidroponik selada (pH, PPM, level air, dan suhu/kelembapan) menggunakan Machine Learning, bukan logika if-else manual di ESP32?"),
+  bullet("Bagaimana mencegah interferensi listrik (ground loop) antara probe pH H-101, sensor TDS, dan pompa AC 220V di dalam satu tandon?"),
+  bullet("Bagaimana memisahkan jalur dosing Nutrisi AB Mix A dan AB Mix B serta koreksi pH-/pH+ secara otomatis tanpa risiko overdosis?"),
+  bullet("Bagaimana menyajikan monitoring real-time, simulasi, export data, dan AI Assistant berbasis LLM di dashboard Streamlit?"),
   h2("2.2 Target Output & Indikator Keberhasilan"),
-  bullet("Model klasifikasi 3 kelas (Normal/Waspada/Kritis) dengan metrik evaluasi terdokumentasi (accuracy, precision, recall/F1, confusion matrix)."),
-  bullet("Pipeline end-to-end: sensor -> dataset -> model training -> live prediction -> output aktuator + dashboard."),
-  bullet("Dashboard Streamlit yang menampilkan data real-time, hasil prediksi, status dosing, dan grafik historis."),
-  bullet("Sistem dosing nutrisi otomatis dengan pengaman berlapis (ambang PPM, cek level air, cooldown, batas per jam, dan hard cap durasi pulsa di firmware)."),
+  bullet("Model klasifikasi 4 kelas (Optimal, Perlu_Nutrisi, Perlu_Koreksi_pH, Air_Kurang) dengan perbandingan 4 kandidat model (Random Forest, Decision Tree, KNN, Logistic Regression) terdokumentasi dan tersimpan ke hydroponics_model.pkl."),
+  bullet("Pipeline end-to-end: Sensor (terisolasi) -> MQTT QoS 0 (hidroponik/sensor/data) -> Live ML Inference -> MQTT QoS 1 (hidroponik/control/cmd) -> Relay 8-Channel + 3 Pilot Lamp + LCD 16x2 + Dashboard Streamlit."),
+  bullet("Dashboard Streamlit dengan indikator, grafik tren, tabel terfilter, form input & session_state, Mode Simulasi, export CSV/JSON, serta AI Assistant (Gemini API / Ollama)."),
   h2("2.3 Komponen Input & Output"),
-  bullet("Input: DHT11 (suhu, kelembapan), HC-SR04 (jarak permukaan air), sensor pH, sensor TDS/PPM."),
-  bullet("Output: relay kipas, relay pompa sirkulasi, buzzer (alarm kondisi Kritis), relay pompa dosing nutrisi, dashboard Streamlit."),
+  bullet("Input: Probe pH H-101 (BNC, kalibrasi 3 titik), sensor TDS/EC, ultrasonik HC-SR04, DHT11 (opsional), dan tombol navigasi panel (SET, UP, DOWN, RST)."),
+  bullet("Output: Relay 8-Channel (Pompa Sirkulasi AC 220V, Pompa Peristaltik AB Mix A, AB Mix B, pH-, pH+, Pompa Refill Air), 3 Pilot Lamp (Hijau, Kuning, Merah), LCD 16x2 I2C, dan Dashboard Streamlit."),
 );
 
 // ---------------- 3. Komponen yang Digunakan ----------------
 children.push(
   h1("3. Komponen yang Digunakan"),
-  p("Daftar lengkap hardware dan software yang dipakai pada proyek ini:"),
+  p("Seluruh perangkat dirakit ke dalam Box Panel Listrik Custom dengan pemisahan fisik jalur AC 220V dan DC 5V/12V:"),
   table(
     ["Komponen", "Jml", "Fungsi"],
     [
-      ["ESP32 DevKit V1", "1", "Controller utama, pembaca sensor, pengendali relay, klien WiFi/MQTT"],
-      ["DHT11", "1", "Mengukur suhu dan kelembapan udara"],
-      ["HC-SR04", "1", "Mengukur jarak ke permukaan air tandon"],
-      ["Sensor pH (analog + probe)", "1", "Mengukur keasaman larutan nutrisi"],
-      ["Sensor TDS (analog + probe)", "1", "Mengukur konsentrasi nutrisi (PPM) larutan"],
-      ["Modul relay", "3", "Saklar kipas, pompa sirkulasi, dan pompa dosing nutrisi"],
-      ["Buzzer", "1", "Alarm kondisi Kritis"],
-      ["Pompa peristaltik (dosing), 12V", "1", "Mendosing larutan nutrisi AB ke tandon utama secara otomatis"],
-      ["Tandon larutan nutrisi AB + selang", "1 set", "Wadah sumber larutan yang didosing pompa peristaltik"],
-      ["OLED 0,96\" I2C", "1", "Display status lokal"],
-      ["Breadboard, kabel jumper", "-", "Prototyping"],
+      ["ESP32 DevKit", "1", "Mikrokontroler utama, pembaca sensor terisolasi, klien WiFi/MQTT"],
+      ["PSU Jaring 12V DC + Step-Down 5V", "1 set", "Catu daya pompa peristaltik (12V) dan ESP32/sensor stabil (5V)"],
+      ["Probe pH H-101 (BNC) + Modul + Buffer", "1 set", "Mengukur keasaman larutan (kalibrasi 3 titik: 4.00, 6.86, 9.18)"],
+      ["Sensor TDS / EC", "1", "Mengukur konsentrasi nutrisi terlarut (PPM) secara bergantian dengan pH"],
+      ["Ultrasonik HC-SR04", "1", "Mengukur jarak permukaan air tandon utama"],
+      ["DHT11 (Opsional)", "1", "Mengukur suhu & kelembapan udara sekitar panel/greenhouse"],
+      ["Modul Relay 8-Channel (+2-Ch cadangan)", "1 set", "Mengendalikan pompa sirkulasi AC, pompa dosing, refill, & pilot lamp"],
+      ["Pompa Peristaltik 12V DC", "3-4", "Jalur terpisah untuk AB Mix A, AB Mix B, pH Down (pH-), dan pH Up (pH+)"],
+      ["Pompa Submersible AC 220V + Refill", "2", "Sirkulasi closed-loop ke 4 gully selada dan refill air baku"],
+      ["LCD 16x2 I2C + Tombol (SET/UP/DOWN/RST)", "1 set", "Antarmuka panel (HMI) lokal dan emergency stop pulsa dosing"],
+      ["Pilot Lamp (Hijau, Kuning, Merah)", "3", "Indikator visual Optimal (H), Warning/Dosing (K), dan Kritis/Air Kurang (M)"],
     ],
     [3200, 1200, 4960],
   ),
   new Paragraph({ text: "", spacing: { after: 160 } }),
-  p(
-    "Catatan: channel relay ke-3 yang semula direncanakan untuk lampu tambahan (fitur ini " +
-    "tidak dipakai di scope ML saat ini) dipakai ulang untuk pompa dosing nutrisi, sehingga " +
-    "tidak perlu mengajukan modul relay tambahan ke dosen pembimbing.",
-    { italics: true },
-  ),
-  new Paragraph({ text: "", spacing: { after: 160 } }),
-  p("Software: Arduino IDE (firmware ESP32), Python (scikit-learn, pandas, joblib, paho-mqtt, Streamlit, Plotly), MQTT broker HiveMQ publik.", { italics: true }),
+  p("Software: Arduino IDE (firmware ESP32), Python (scikit-learn, pandas, joblib, paho-mqtt, Streamlit, Plotly, requests), MQTT broker HiveMQ (QoS 0 & QoS 1), serta Google Gemini API / Ollama (opsional).", { italics: true }),
 );
 
 // ---------------- 4. Dataset & Labeling ----------------
@@ -192,62 +173,46 @@ children.push(
   h1("4. Dataset & Labeling"),
   h2("4.1 Metode Pengumpulan Data"),
   p(
-    "Data dikumpulkan langsung dari sensor fisik (bukan dummy) menggunakan data_logger.py yang " +
-    "berlangganan topik MQTT telemetry dan menyimpan setiap pembacaan ke CSV. Pengumpulan " +
-    "dilakukan sambil sengaja mengubah kondisi fisik (memanaskan DHT11, mengangkat/menurunkan " +
-    "permukaan air, mengganti konsentrasi larutan nutrisi) supaya dataset mencakup ketiga kelas."
+    "Data dikumpulkan langsung dari pembacaan sensor riil di tandon utama (bukan data dummy) menggunakan " +
+    "data_logger.py yang berlangganan topik hidroponik/sensor/data (QoS 0). Pengambilan data dilakukan " +
+    "sambil sengaja mengubah kondisi fisik larutan (menurunkan level air, menambah/mengencerkan nutrisi, " +
+    "menggeser pH) agar keempat kelas terwakili minimal 150 baris."
   ),
-  h2("4.2 Pelabelan"),
+  h2("4.2 Pelabelan 4 Kelas Operasional"),
   p(
-    "Label (Normal/Waspada/Kritis) dihasilkan otomatis oleh auto_label.py berdasarkan aturan " +
-    "ambang batas per parameter, dengan label akhir = kondisi TERBURUK di antara kelima " +
-    "parameter pada baris tersebut. Pendekatan ini dipakai untuk bootstrap label pada skala " +
-    "ratusan baris yang tidak praktis dilabeli manual satu per satu."
+    "Label dihasilkan otomatis oleh auto_label.py berdasarkan target budidaya selada dengan prioritas " +
+    "keselamatan operasional: (1) Air_Kurang, (2) Perlu_Koreksi_pH, (3) Perlu_Nutrisi, (4) Optimal."
   ),
   table(
-    ["Parameter", "Normal", "Waspada", "Kritis"],
+    ["Kelas Label", "Kondisi Sensor", "Pilot Lamp", "Aksi Aktuator dari Model"],
     [
-      ["Suhu (°C)", "<= 32", "32 - 36", "> 36"],
-      ["Kelembapan (%)", "<= 65", "65 - 78", "> 78"],
-      ["Jarak air (cm)", "<= 180", "180 - 200", ">= 200"],
-      ["pH", "5,5 - 6,5", "5,3-5,5 / 6,5-6,7", "< 5,3 / > 6,7"],
-      ["PPM", "560 - 840", "450-560 / 840-950", "< 450 / > 950"],
+      ["Optimal", "pH 5,5-6,2, PPM >= 560, Air cukup", "Hijau ON", "Sirkulasi ON, semua dosing OFF"],
+      ["Perlu_Nutrisi", "TDS/PPM < 560, Air cukup, pH ideal", "Kuning ON", "Pulsa AB Mix A & AB Mix B terpisah"],
+      ["Perlu_Koreksi_pH", "pH < 5,5 atau pH > 6,2, Air cukup", "Kuning ON", "Pulsa pompa pH+ atau pH-"],
+      ["Air_Kurang", "Jarak air >= 190 cm (tandon rendah)", "Merah ON", "Pulsa refill air baku, tahan dosing"],
     ],
   ),
   new Paragraph({ text: "", spacing: { after: 160 } }),
   h2("4.3 Ringkasan Dataset"),
-  placeholder("jumlah total baris dataset final (minimal 150), distribusi tiap kelas (Normal/Waspada/Kritis), dan rentang waktu pengumpulan data -- ambil dari output auto_label.py"),
-  p("Contoh struktur dataset (dataset_berlabel.csv):"),
-  table(
-    ["timestamp", "suhu", "hum", "jarak", "ph", "ppm", "label"],
-    [
-      ["2026-12-05 10:00", "28.5", "60", "150", "6.0", "700", "Normal"],
-      ["2026-12-05 10:05", "34.0", "70", "190", "5.4", "580", "Waspada"],
-      ["2026-12-05 10:10", "38.0", "85", "220", "4.8", "400", "Kritis"],
-    ],
-    [1900, 1060, 1060, 1060, 1060, 1060, 2160],
-  ),
+  placeholder("jumlah total baris dataset final (minimal 150), distribusi tiap kelas (Optimal, Perlu_Nutrisi, Perlu_Koreksi_pH, Air_Kurang), dan rentang waktu pengumpulan data"),
 );
 
 // ---------------- 5. Skema Rangkaian ----------------
 children.push(
-  h1("5. Skema Rangkaian"),
-  placeholder("foto wiring real hasil perakitan (boleh beberapa foto dari sudut berbeda) atau sketsa rangkaian"),
-  h2("5.1 Pemetaan GPIO"),
+  h1("5. Skema Rangkaian & Aturan Isolasi Hardware"),
+  placeholder("foto wiring riil Box Panel Listrik Custom (pemisahan jalur AC 220V dan DC 5V/12V, jarak probe pH-TDS 10-15 cm)"),
+  h2("5.1 Pemetaan Pin & Relay 8-Channel"),
   table(
-    ["GPIO", "Fungsi", "Mode"],
+    ["GPIO ESP32", "Komponen / Channel", "Keterangan"],
     [
-      ["18", "Relay kipas", "OUTPUT"],
-      ["19", "Relay pompa sirkulasi", "OUTPUT"],
-      ["23", "Buzzer", "OUTPUT"],
-      ["4", "Relay pompa dosing nutrisi (pulsa)", "OUTPUT"],
-      ["25", "HC-SR04 TRIG", "OUTPUT"],
-      ["26", "HC-SR04 ECHO", "INPUT (pembagi tegangan)"],
-      ["27", "DHT11 data", "Digital I/O"],
-      ["35", "Sensor pH (analog)", "ADC1"],
-      ["32", "Sensor TDS (analog)", "ADC1"],
-      ["21", "I2C SDA (OLED)", "I2C"],
-      ["22", "I2C SCL (OLED)", "I2C"],
+      ["35 (ADC1)", "Probe pH H-101 (BNC)", "Kalibrasi 3 titik (4.00, 6.86, 9.18)"],
+      ["32 (ADC1) & 33", "Sensor TDS + PIN_TDS_PWR", "Daya TDS diputus saat membaca pH (anti ground loop)"],
+      ["25 & 26", "HC-SR04 TRIG & ECHO", "Pengukur level air tandon utama"],
+      ["27", "DHT11 (Opsional)", "Suhu & kelembapan udara"],
+      ["21 & 22", "I2C SDA & SCL", "LCD 16x2 I2C (0x27)"],
+      ["34, 36, 39, 13", "Tombol SET, UP, DOWN, RST", "Navigasi halaman LCD & emergency stop"],
+      ["18, 19, 4, 16, 17, 5", "Relay CH1-CH6", "Sirkulasi AC, AB Mix A, AB Mix B, pH-, pH+, Refill Air"],
+      ["23, 14, 12", "Pilot Lamp Hijau, Kuning, Merah", "Indikator status di tutup panel"],
     ],
   ),
 );
@@ -256,12 +221,10 @@ children.push(
 children.push(
   h1("6. Alur Sistem"),
   p("Diagram alur data: Sensor -> Dataset -> Model -> Prediksi -> Output", { bold: true }),
-  bullet("Sensor: ESP32 membaca DHT11, HC-SR04, pH, TDS setiap 1 detik dan mempublikasikan telemetry JSON ke MQTT tiap 5 detik."),
-  bullet("Dataset: data_logger.py mencatat telemetry ke CSV, lalu auto_label.py menambahkan label Normal/Waspada/Kritis."),
-  bullet("Model: train_model.py melatih RandomForestClassifier dari dataset berlabel dan menyimpan model terlatih."),
-  bullet("Prediksi: predict_service.py memuat model, berlangganan telemetry, menjalankan model.predict() secara live."),
-  bullet("Output: predict_service.py mengirim perintah ON/OFF ke topik cmd/kipas, cmd/pompa, cmd/buzzer berdasarkan label prediksi; dashboard_ml.py menampilkan semuanya secara real-time."),
-  bullet("Dosing nutrisi: secara paralel, predict_service.py mengecek nilai PPM mentah (bukan label klasifikasi) setiap telemetry masuk -- jika PPM rendah dan lolos semua pengaman (level air cukup, cooldown terlewati, belum melebihi batas per jam), kirim perintah PULSE ke cmd/dosing; firmware menjalankan pompa dosing selama durasi tetap lalu mati otomatis."),
+  bullet("Sensor (ESP32): Membaca HC-SR04, pH H-101, dan TDS secara bergantian (terisolasi), lalu mempublikasikan JSON ke topik hidroponik/sensor/data dengan QoS 0."),
+  bullet("Dataset & Training: data_logger.py mencatat ke CSV, auto_label.py memberi 4 label kelas, train_model.py membandingkan 4 kandidat model dan menyimpan model terbaik ke hydroponics_model.pkl."),
+  bullet("Live Inference (predict_service.py): Memuat hydroponics_model.pkl sekali saat inisialisasi, memprediksi kelas dari payload QoS 0, lalu mengirim perintah JSON aktuator & pilot lamp ke topik hidroponik/control/cmd dengan QoS 1."),
+  bullet("Output & Dashboard: ESP32 menggerakkan Relay 8-Channel, Pilot Lamp, dan LCD 16x2; dashboard_ml.py menampilkan indikator, grafik, tabel, form uji manual, export CSV/JSON, serta AI Assistant (Gemini/Ollama)."),
 );
 
 // ---------------- 7. Penjelasan Logika Program ----------------
@@ -269,91 +232,68 @@ children.push(
   h1("7. Penjelasan Logika Program"),
   h2("7.1 Firmware ESP32 (esp32_hydroponics_ml.ino)"),
   p(
-    "Firmware TIDAK menjalankan logika if-else untuk menentukan kondisi tanaman. Fungsinya " +
-    "terbatas pada: membaca sensor tiap 1 detik, mempublikasikan telemetry JSON tiap 5 detik, " +
-    "dan menggerakkan relay/buzzer sesuai perintah yang diterima dari topik cmd/* (yang berasal " +
-    "dari predict_service.py). Satu-satunya pengaman lokal untuk kipas/pompa/buzzer: paksa pompa " +
-    "sirkulasi mati bila sensor jarak air error (tidak ada pantulan HC-SR04 dalam 30ms), dan " +
-    "fail-safe timeout 15 menit untuk mematikan aktuator bila tidak ada perintah baru."
+    "Firmware tidak menjalankan logika if-else untuk menentukan status larutan atau dosis. Pembacaan pH " +
+    "dan TDS dilakukan bergantian dengan memutus daya modul TDS (PIN_TDS_PWR = LOW) selama pembacaan pH " +
+    "H-101. Seluruh aktuator dikendalikan melalui callback MQTT pada topik hidroponik/control/cmd (QoS 1), " +
+    "dengan hard safety cap durasi pulsa non-blocking (DOSING_PULSA_MS / REFILL_PULSA_MS) dan pengaman " +
+    "error HC-SR04."
   ),
-  h2("7.2 predict_service.py"),
+  h2("7.2 Training & Live Inference (train_model.py & predict_service.py)"),
   p(
-    "Berlangganan topik telemetry, membentuk vektor fitur [suhu, hum, jarak, ph, ppm] sesuai " +
-    "urutan kolom saat training, menjalankan model.predict() dan model.predict_proba() untuk " +
-    "label dan confidence, lalu menerjemahkan label menjadi perintah ON/OFF aktuator dan " +
-    "mempublikasikannya kembali ke MQTT."
+    "train_model.py membandingkan Random Forest, Decision Tree, KNN, dan Logistic Regression, lalu " +
+    "menyimpan model terbaik ke hydroponics_model.pkl via joblib.dump(). predict_service.py memuat model " +
+    "dengan joblib.load() sebelum masuk loop MQTT, menerjemahkan label prediksi menjadi perintah pompa " +
+    "AB Mix A/B terpisah, pH-/pH+, refill air, serta pilot lamp dengan lapisan pengaman cooldown dan batas " +
+    "pulsa per jam."
   ),
-  h2("7.3 Dosing Nutrisi Otomatis -- Arsitektur Keamanan Berlapis"),
+  h2("7.3 Dashboard Streamlit & AI Assistant (dashboard_ml.py)"),
   p(
-    "Dosing TIDAK memakai label 3 kelas hasil klasifikasi, karena label tersebut adalah status " +
-    "GABUNGAN kelima parameter (kondisi TERBURUK), sehingga tidak cukup presisi untuk " +
-    "menentukan parameter mana yang perlu dikoreksi. Dosing memakai pengecekan langsung pada " +
-    "nilai PPM, dengan empat lapis pengaman yang bekerja independen satu sama lain:"
-  ),
-  bullet("Lapis 1 (predict_service.py): dosing hanya dipicu jika PPM < 560 (di bawah rentang Normal)."),
-  bullet("Lapis 2 (predict_service.py): dosing DITAHAN jika level air tandon kritis rendah (jarak >= 200cm) -- supaya larutan yang tersisa tidak jadi terlalu pekat."),
-  bullet("Lapis 3 (predict_service.py): cooldown minimum 5 menit antar dosing, dan maksimum 6 kali dosing per jam -- mengantisipasi sensor TDS rusak/salah baca terus-menerus."),
-  bullet("Lapis 4 (firmware ESP32, PALING KRITIS): pompa dosing hanya bisa menyala sebagai PULSA berdurasi tetap (3 detik, non-blocking memakai millis()), lalu mati sendiri secara otomatis -- berapa pun perintah yang dikirim dan walau koneksi ke predict_service.py terputus di tengah jalan, pompa TIDAK PERNAH menyala lebih dari durasi pulsa tersebut."),
-  p(
-    "Durasi pulsa 3 detik adalah nilai awal yang HARUS dikalibrasi ulang sesuai debit (ml/detik) " +
-    "pompa peristaltik yang sebenarnya dipakai, supaya satu pulsa setara dosis yang diinginkan " +
-    "(lihat komentar TODO KALIBRASI pada esp32_hydroponics_ml.ino dan README proyek)."
-  ),
-  h2("7.4 Dashboard (dashboard_ml.py)"),
-  p(
-    "Berlangganan topik telemetry dan prediksi, menampilkan kartu sensor real-time, status " +
-    "keempat aktuator (kipas, pompa, buzzer, pompa dosing), label prediksi + confidence, status " +
-    "dosing (dipicu/ditahan beserta alasannya) dan grafik historis Plotly. Punya mode simulasi " +
-    "untuk demo tanpa hardware (menghasilkan data acak per kelas) sesuai syarat panduan."
+    "Menampilkan indikator KPI sensor, status aktuator & pilot lamp, donut gauge confidence, grafik tren " +
+    "Plotly, tabel terfilter, form input uji prediksi (session_state), Mode Simulasi, export CSV/JSON, " +
+    "serta AI Assistant berbasis Gemini API / Ollama yang terhubung ke konteks sensor dan prediksi ML aktual."
   ),
 );
 
 // ---------------- 8. Hasil Training Model ----------------
 children.push(
-  h1("8. Hasil Training Model"),
-  placeholder("isi dari evaluasi_model.json hasil train_model.py: accuracy, precision, recall, f1-score, jumlah data train/test"),
+  h1("8. Hasil Training & Perbandingan Model"),
+  placeholder("isi dari evaluasi_model.json hasil train_model.py: perbandingan 4 kandidat model + metrik model terbaik"),
   table(
-    ["Metrik", "Nilai"],
+    ["Kandidat Model", "Accuracy", "Precision", "Recall", "F1-Score"],
     [
-      ["Accuracy", "[ISI]"],
-      ["Precision", "[ISI]"],
-      ["Recall", "[ISI]"],
-      ["F1-Score", "[ISI]"],
-      ["Jumlah data latih", "[ISI]"],
-      ["Jumlah data uji", "[ISI]"],
+      ["Random Forest", "[ISI]", "[ISI]", "[ISI]", "[ISI]"],
+      ["Decision Tree", "[ISI]", "[ISI]", "[ISI]", "[ISI]"],
+      ["KNN", "[ISI]", "[ISI]", "[ISI]", "[ISI]"],
+      ["Logistic Regression", "[ISI]", "[ISI]", "[ISI]", "[ISI]"],
     ],
   ),
   new Paragraph({ text: "", spacing: { after: 160 } }),
   placeholder("tempelkan gambar confusion_matrix.png hasil train_model.py di sini"),
   h2("Insight Hasil Model"),
-  placeholder("analisis singkat: kelas mana yang paling sering salah diprediksi, kemungkinan penyebabnya (mis. data kelas tersebut sedikit), dan apakah hasil sudah memadai untuk deployment"),
+  placeholder("analisis model terbaik yang tersimpan ke hydroponics_model.pkl dan evaluasi kesalahan antar kelas"),
 );
 
 // ---------------- 9. Hasil Pengujian ----------------
 children.push(
   h1("9. Hasil Pengujian"),
-  p("Pengujian dilakukan dengan mengubah kondisi fisik sensor secara langsung dan mengamati respons model serta aktuator."),
+  p("Pengujian dilakukan pada kondisi fisik larutan di tandon serta pengujian komunikasi MQTT QoS 0/1."),
   table(
-    ["ID", "Skenario", "Input/Kondisi", "Prediksi Model", "Respons Aktuator", "Status"],
+    ["ID", "Skenario", "Input/Kondisi", "Prediksi Model", "Respons Aktuator & Pilot Lamp", "Status"],
     [
-      ["TC-01", "Kondisi normal", "Suhu ~27°C, air cukup, pH/PPM normal", "[ISI]", "[ISI]", "[ISI]"],
-      ["TC-02", "Suhu tinggi", "DHT11 dipanaskan > 36°C", "[ISI]", "[ISI]", "[ISI]"],
-      ["TC-03", "Air rendah", "Tandon dikosongkan, jarak >= 200cm", "[ISI]", "[ISI]", "[ISI]"],
-      ["TC-04", "pH ekstrem", "Larutan diubah pH < 5,3", "[ISI]", "[ISI]", "[ISI]"],
-      ["TC-05", "PPM ekstrem", "Larutan diencerkan, PPM < 450", "[ISI]", "[ISI]", "[ISI]"],
-      ["TC-06", "Kombinasi Kritis", "Suhu tinggi + air rendah bersamaan", "[ISI]", "[ISI]", "[ISI]"],
-      ["TC-07", "Sensor air error", "HC-SR04 ditutup/dihalangi", "[ISI]", "Pompa paksa OFF (pengaman lokal)", "[ISI]"],
-      ["TC-08", "Koneksi MQTT terputus", "WiFi/broker diputus sementara", "[ISI]", "Aktuator fail-safe OFF setelah 15 menit", "[ISI]"],
-      ["TC-09", "Dashboard mode simulasi", "Toggle simulasi diaktifkan tanpa hardware", "-", "Dashboard tetap menampilkan data (simulasi)", "[ISI]"],
-      ["TC-10", "Dosing terpicu", "Larutan diencerkan sampai PPM < 560, air tandon cukup", "-", "cmd/dosing=PULSE terkirim, relay dosing ON 3 detik lalu OFF sendiri", "[ISI]"],
-      ["TC-11", "Dosing ditahan (air kritis)", "PPM < 560 TAPI jarak air >= 200cm", "-", "Dosing TIDAK terpicu, dashboard menampilkan alasan 'air tandon kritis rendah'", "[ISI]"],
-      ["TC-12", "Dosing cooldown", "Setelah TC-10, telemetry PPM rendah masuk lagi < 5 menit kemudian", "-", "Dosing kedua DITAHAN, dashboard menampilkan sisa waktu cooldown", "[ISI]"],
-      ["TC-13", "Pengaman pulsa firmware", "Kirim beberapa perintah PULSE beruntun ke cmd/dosing", "-", "Relay dosing tetap mati setelah 3 detik pertama, tidak diperpanjang", "[ISI]"],
+      ["TC-01", "Kondisi Optimal", "pH 5,8, PPM 700, air cukup", "[ISI]", "Pilot Hijau ON, pompa dosing OFF", "[ISI]"],
+      ["TC-02", "Perlu Nutrisi", "PPM < 560, air cukup, pH ideal", "[ISI]", "Pilot Kuning ON, pulsa AB Mix A & B terpisah", "[ISI]"],
+      ["TC-03", "Koreksi pH Turun", "pH > 6,2", "[ISI]", "Pilot Kuning ON, pulsa pompa pH- aktif", "[ISI]"],
+      ["TC-04", "Koreksi pH Naik", "pH < 5,5", "[ISI]", "Pilot Kuning ON, pulsa pompa pH+ aktif", "[ISI]"],
+      ["TC-05", "Air Tandon Kurang", "Jarak air >= 190 cm", "[ISI]", "Pilot Merah ON, pompa refill aktif, dosing ditahan", "[ISI]"],
+      ["TC-06", "Isolasi Listrik pH-TDS", "Pembacaan pH vs TDS di tandon", "-", "Nilai pH stabil saat modul TDS diputus bergantian", "[ISI]"],
+      ["TC-07", "Pengaman Cooldown & Pulsa", "Perintah berturut-turut < 5 menit", "-", "Pulsa ditahan cooldown; hard cap 3 detik di ESP32", "[ISI]"],
+      ["TC-08", "Dashboard Simulasi & Export", "Toggle simulasi + uji form + export", "-", "Grafik, tabel, indikator, dan CSV/JSON berjalan normal", "[ISI]"],
+      ["TC-09", "AI Assistant (Gemini/Ollama)", "Tanya kondisi aktual di dashboard", "-", "Jawaban sesuai angka sensor & prediksi ML aktual", "[ISI]"],
     ],
-    [700, 1800, 2500, 1400, 2000, 960],
+    [700, 1700, 2200, 1400, 2400, 960],
   ),
   new Paragraph({ text: "", spacing: { after: 160 } }),
-  placeholder("foto/screenshot bukti tiap skenario (Serial Monitor, dashboard, confusion matrix saat live)"),
+  placeholder("foto/screenshot bukti tiap skenario (LCD 16x2, Serial Monitor, dashboard, pilot lamp, confusion matrix)"),
 );
 
 // ---------------- 10. Integrasi IoT + AI ----------------
@@ -362,11 +302,10 @@ children.push(
   table(
     ["Komponen", "Implementasi"],
     [
-      ["IoT Communication", "MQTT (broker.hivemq.com, port 1883), topik hidroponik/bitbyte_ml_uniku/*"],
-      ["AI Inference", "Python (scikit-learn RandomForestClassifier) dijalankan di predict_service.py, bukan on-device ESP32"],
-      ["Output", "Relay kipas, relay pompa, buzzer -- dipicu oleh label hasil prediksi"],
-      ["Dosing Otomatis", "Relay pompa peristaltik -- dipicu oleh nilai PPM langsung + 4 lapis pengaman (lihat Bagian 7.3), bukan oleh label klasifikasi"],
-      ["Monitoring Dashboard", "Streamlit (dashboard_ml.py), real-time + mode simulasi"],
+      ["IoT Communication", "MQTT HiveMQ (QoS 0 pada hidroponik/sensor/data, QoS 1 pada hidroponik/control/cmd)"],
+      ["AI Inference", "Python scikit-learn (hydroponics_model.pkl dimuat sekali via joblib.load di predict_service.py)"],
+      ["Output Fisik", "Relay 8-Channel (Sirkulasi AC, AB Mix A, AB Mix B, pH-, pH+, Refill Air) & 3 Pilot Lamp"],
+      ["Dashboard & LLM", "Streamlit (indikator, grafik, tabel, form session_state, Mode Simulasi, export, AI Assistant)"],
     ],
     [3000, 6360],
   ),
@@ -378,10 +317,10 @@ children.push(
   table(
     ["Nama", "Peran", "Tanggung Jawab"],
     [
-      ["Rehan Janwar Pratama (Ketua)", "Integrasi sistem", "Koordinasi tim, integrasi hardware-software-ML, pengecekan akhir deliverable"],
-      ["Melati Nurul Izzati", "Dokumentasi & pengujian", "Penyusunan laporan, skenario pengujian, pengumpulan screenshot/dataset"],
-      ["Muhamad Farel Fauzan", "Firmware & hardware", "Wiring, kalibrasi sensor, firmware ESP32"],
-      ["Rizky Riaadha Rismandana", "ML & dashboard", "Training model, predict_service.py, dashboard Streamlit"],
+      ["Rehan Janwar Pratama (Ketua)", "Integrasi sistem", "Koordinasi tim, integrasi panel-software-ML, pengecekan akhir deliverable"],
+      ["Melati Nurul Izzati", "Dokumentasi & pengujian", "Penyusunan laporan, skenario pengujian, pengumpulan dataset & screenshot"],
+      ["Muhamad Farel Fauzan", "Firmware & hardware", "Box panel listrik, kalibrasi pH 3 titik, isolasi pH-TDS, firmware ESP32"],
+      ["Rizky Riaadha Rismandana", "ML, dashboard & LLM", "Training 4 model, predict_service.py, dashboard Streamlit, AI Assistant"],
     ],
     [2600, 1800, 4960],
   ),
@@ -391,23 +330,19 @@ children.push(
 children.push(
   h1("12. Kendala & Solusi"),
   placeholder(
-    "isi dengan kendala nyata yang dialami tim, misalnya: keterbatasan komponen kit awal " +
-    "(diselesaikan dengan pengajuan HC-SR04/sensor pH/TDS/relay tambahan ke dosen pembimbing), " +
-    "kalibrasi sensor pH/TDS yang butuh beberapa kali percobaan, dataset awal tidak seimbang " +
-    "antar kelas (diatasi dengan pengumpulan data terarah per kelas), dll."
+    "isi dengan kendala nyata tim, misalnya: interferensi pembacaan pH akibat ground loop TDS/pompa AC " +
+    "(diatasi dengan isolasi daya TDS bergantian & pemisahan jalur AC/DC), kalibrasi 3 titik pH H-101, " +
+    "dan penyeimbangan dataset 4 kelas."
   ),
 );
 
 // ---------------- 13. Pengembangan Lanjutan (Opsional) ----------------
 children.push(
   h1("13. Pengembangan Lanjutan (Opsional)"),
-  bullet("Menambah dosing pH+ dan pH- (koreksi keasaman dua arah) melengkapi dosing nutrisi yang sudah berjalan -- butuh 2 tandon larutan dan 2 pompa peristaltik tambahan, sesuai elemen PH+/PH- pada sketsa rancangan dosen yang belum diimplementasikan pada iterasi ini."),
-  bullet("Memisahkan dosing Nutrisi A dan Nutrisi B (saat ini memakai satu larutan AB premix/gabungan) untuk kontrol rasio nutrisi yang lebih presisi."),
-  bullet("Menambah fitur cahaya (LDR) kembali ke model untuk cakupan parameter yang lebih lengkap."),
-  bullet("Edge deployment model ke Edge Impulse supaya inference bisa berjalan langsung di ESP32/ESP32-CAM tanpa bergantung pada Python."),
-  bullet("Menyimpan data historis ke database untuk analisis tren pertumbuhan jangka panjang."),
-  bullet("Notifikasi Telegram/WhatsApp saat kondisi Kritis terdeteksi atau saat dosing dipicu."),
-  bullet("(Opsional) Integrasi LLM sebagai AI Assistant untuk menjelaskan hasil prediksi dan memberi rekomendasi berbasis konteks data -- lihat catatan di README proyek untuk arsitektur yang disarankan."),
+  bullet("Edge deployment model ke Edge Impulse / TensorFlow Lite Micro agar inference berjalan langsung di ESP32 tanpa ketergantungan jaringan."),
+  bullet("Penyimpanan data historis jangka panjang ke database cloud (PostgreSQL / InfluxDB) untuk analisis tren pertumbuhan antar siklus panen."),
+  bullet("Notifikasi otomatis Telegram/WhatsApp ketika status Air_Kurang atau anomali sensor terdeteksi."),
+  bullet("Pengembangan AI Assistant multimodal untuk deteksi visual kesehatan daun selada melalui kamera ESP32-CAM."),
 );
 
 const doc = new Document({

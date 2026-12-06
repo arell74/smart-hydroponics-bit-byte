@@ -8,9 +8,9 @@ Dikembangkan oleh **Tim Bit&Byte** — *Samsung Innovation Campus Batch 8 (Unive
 
 ## ✨ Fitur Utama
 
-- **Pemantauan Real-Time (IoT + MQTT):** Membaca 5 parameter sensor (**Suhu**, **Kelembapan**, **Jarak Air Tandon**, **pH Larutan**, **TDS/PPM**) dari ESP32 melalui broker MQTT.
-- **Klasifikasi Kondisi Berbasis AI/ML:** Model `RandomForestClassifier` memprediksi kondisi tanaman ke dalam 3 kelas (**Normal**, **Waspada**, **Kritis**) beserta nilai *confidence*, lalu menggerakkan aktuator (**Kipas**, **Pompa Sirkulasi**, **Buzzer**) berdasarkan hasil prediksi model.
-- **Dosing Nutrisi Otomatis (4 Lapis Pengaman):** Mengaktifkan pompa peristaltik secara pulsa saat `PPM < 560` dengan pengaman level air tandon kritis, *cooldown* 5 menit, batas maksimum 6 kali/jam, dan *hard cap* durasi pulsa 3 detik di firmware ESP32.
+- **Pemantauan Real-Time (IoT + MQTT):** Membaca sensor **pH H-101** (kalibrasi 3 titik, terisolasi listrik dari TDS), **TDS/PPM**, **Jarak Air HC-SR04**, serta **DHT11** (opsional) melalui ESP32 dan broker MQTT.
+- **Klasifikasi 4 Kelas Berbasis AI/ML:** Model `RandomForestClassifier` memprediksi kondisi larutan ke dalam 4 kelas operasional (**Optimal**, **Perlu_Nutrisi**, **Perlu_Koreksi_pH**, **Air_Kurang**) beserta *confidence score*, lalu menggerakkan **Relay 8-Channel** & **3 Pilot Lamp** (Hijau, Kuning, Merah) murni berdasarkan hasil prediksi model.
+- **Dosing & Refill Otomatis Terpisah (Pengaman Berlapis):** Mengendalikan pompa peristaltik **AB Mix A & AB Mix B** secara terpisah, pompa **pH- / pH+**, dan pompa **Refill Air Baku** dengan *cooldown*, batas pulsa per jam, dan *hard cap* durasi pulsa di firmware ESP32.
 - **Dashboard Interaktif Streamlit (`dashboard/dashboard_ml.py`):**
   - **Indikator, Grafik, & Tabel:** Kartu KPI sensor + status, *progress bar*, *donut gauge* *confidence* & aktuator, grafik tren Plotly interaktif, dan tabel riwayat terfilter.
   - **Integrasi AI/ML & Input Form (`session_state`):** Mendukung prediksi *live* via MQTT, pemuatan/unggah model `.pkl`, **Mode Simulasi** tanpa hardware, serta **Form Uji Prediksi AI/ML** manual.
@@ -30,7 +30,7 @@ smart-hydroponics-ml/
 │   └── dashboard_ml.py             # Aplikasi dashboard Streamlit
 ├── data_collection/
 │   ├── data_logger.py              # Mencatat telemetry MQTT ke CSV
-│   ├── auto_label.py               # Memberi label otomatis (Normal/Waspada/Kritis)
+│   ├── auto_label.py               # Memberi label otomatis 4 kelas operasional
 │   └── synthetic_data_generator.py # Generator data uji coba pipeline (bukan dataset final)
 ├── docs/
 │   ├── build_report.js             # Generator kerangka laporan .docx
@@ -67,23 +67,23 @@ Buka `http://localhost:8501`. Jika perangkat ESP32 belum terhubung, aktifkan **M
 
 ### 3. Menjalankan Pipeline Hardware + ML Lengkap
 1. **Flash Firmware ESP32:** Buka `firmware/esp32_hydroponics_ml.ino` di Arduino IDE, isi `WIFI_SSID`, `WIFI_PASSWORD`, konstanta kalibrasi pH/TDS, dan pastikan `ID_PERANGKAT` unik, lalu upload ke ESP32.
-2. **Kumpulkan Dataset Asli (minimal 150 baris, 3 kelas):**
+2. **Kumpulkan Dataset Asli (minimal 150 baris, 4 kelas):**
    ```bash
    cd data_collection
-   python data_logger.py --out dataset_mentah.csv --device bitbyte_ml_uniku
+   python data_logger.py --out dataset_mentah.csv
    python auto_label.py --in dataset_mentah.csv --out dataset_berlabel.csv
    ```
-3. **Latih Model ML:**
+3. **Latih & Bandingkan Model ML (Random Forest, Decision Tree, KNN, Logistic Regression):**
    ```bash
    cd ../ml
    python train_model.py --data ../data_collection/dataset_berlabel.csv
    ```
-   Output: `model_hidroponik.pkl`, `confusion_matrix.png`, dan `evaluasi_model.json`.
+   Output: `hydroponics_model.pkl`, `confusion_matrix.png`, dan `evaluasi_model.json`.
 4. **Jalankan Live Inference & Dashboard (2 terminal terpisah):**
    ```bash
-   # Terminal 1
+   # Terminal 1 (subscribe hidroponik/sensor/data QoS 0 -> publish hidroponik/control/cmd QoS 1)
    cd ml
-   python predict_service.py --model model_hidroponik.pkl
+   python predict_service.py --model hydroponics_model.pkl
 
    # Terminal 2
    streamlit run dashboard/dashboard_ml.py

@@ -1,14 +1,15 @@
 """
 auto_label.py
-Menambahkan kolom label (Normal/Waspada/Kritis) ke dataset mentah hasil
-data_logger.py, berdasarkan aturan ambang batas yang sama dipakai di
-laporan Smart Hydroponics versi rule-based sebelumnya (Bagian 8.3).
+Menambahkan kolom label 4 kelas operasional budidaya Selada (Lettuce) ke
+dataset mentah hasil data_logger.py:
+  1. Optimal          (pH 5.5-6.2, PPM 560-840, jarak air < 190 cm)
+  2. Perlu_Nutrisi    (PPM < 560)
+  3. Perlu_Koreksi_pH (pH < 5.5 atau pH > 6.2)
+  4. Air_Kurang       (jarak air >= 190 cm)
 
-Label di sini dipakai sebagai TARGET untuk melatih model ML, bukan
-sebagai logika kontrol runtime -- begitu model sudah dilatih, keputusan
-aktuator mengikuti hasil model.predict() (lewat predict_service.py),
-bukan ambang batas ini lagi. Ini pendekatan umum untuk bootstrap label
-saat label manual satu-per-satu tidak praktis untuk ratusan baris.
+Label di sini dipakai sebagai TARGET untuk melatih model ML, bukan sebagai
+logika kontrol runtime. Saat runtime, seluruh keputusan aktuator & pilot lamp
+mengikuti output model.predict() di predict_service.py.
 
 Pemakaian:
     pip install pandas
@@ -18,73 +19,33 @@ import argparse
 
 import pandas as pd
 
+JARAK_AIR_KURANG = 190.0
+PH_MIN_IDEAL = 5.5
+PH_MAX_IDEAL = 6.2
+PPM_MIN_IDEAL = 560.0
 
-def status_suhu(v):
-    if pd.isna(v):
-        return None
-    if v > 36:
-        return "Kritis"
-    if v > 32:
-        return "Waspada"
-    return "Normal"
-
-
-def status_hum(v):
-    if pd.isna(v):
-        return None
-    if v > 78:
-        return "Kritis"
-    if v > 65:
-        return "Waspada"
-    return "Normal"
-
-
-def status_air(v):
-    if pd.isna(v):
-        return None
-    if v >= 200:
-        return "Kritis"
-    if v > 180:
-        return "Waspada"
-    return "Normal"
-
-
-def status_ph(v):
-    if pd.isna(v):
-        return None
-    if v < 5.3 or v > 6.7:
-        return "Kritis"
-    if v < 5.5 or v > 6.5:
-        return "Waspada"
-    return "Normal"
-
-
-def status_ppm(v):
-    if pd.isna(v):
-        return None
-    if v < 450 or v > 950:
-        return "Kritis"
-    if v < 560 or v > 840:
-        return "Waspada"
-    return "Normal"
-
-
-URUTAN = {"Normal": 0, "Waspada": 1, "Kritis": 2}
+KELAS_TARGET = ["Optimal", "Perlu_Nutrisi", "Perlu_Koreksi_pH", "Air_Kurang"]
 
 
 def label_baris(row):
-    statuses = [
-        status_suhu(row.get("suhu")),
-        status_hum(row.get("hum")),
-        status_air(row.get("jarak")),
-        status_ph(row.get("ph")),
-        status_ppm(row.get("ppm")),
-    ]
-    statuses = [s for s in statuses if s is not None]
-    if not statuses:
+    """Menentukan label prioritas keselamatan operasional (4 kelas)."""
+    jarak = row.get("jarak")
+    ph = row.get("ph")
+    ppm = row.get("ppm")
+
+    if pd.isna(jarak) or pd.isna(ph) or pd.isna(ppm):
         return None
-    # label = kondisi TERBURUK di antara semua parameter
-    return max(statuses, key=lambda s: URUTAN[s])
+
+    # Prioritas 1: Pastikan air tandon cukup sebelum koreksi larutan lain
+    if float(jarak) >= JARAK_AIR_KURANG:
+        return "Air_Kurang"
+    # Prioritas 2: Koreksi pH di luar rentang ideal selada (5.5 - 6.2)
+    if float(ph) < PH_MIN_IDEAL or float(ph) > PH_MAX_IDEAL:
+        return "Perlu_Koreksi_pH"
+    # Prioritas 3: Penambahan nutrisi AB Mix jika PPM < 560
+    if float(ppm) < PPM_MIN_IDEAL:
+        return "Perlu_Nutrisi"
+    return "Optimal"
 
 
 def main():
@@ -102,19 +63,18 @@ def main():
     print("Distribusi kelas:")
     print(df["label"].value_counts())
 
-    for kelas in ["Normal", "Waspada", "Kritis"]:
+    for kelas in KELAS_TARGET:
         n = int((df["label"] == kelas).sum())
-        if n < 30:
+        if n < 25:
             print(
                 f"PERINGATAN: kelas '{kelas}' cuma {n} baris -- kumpulkan data "
-                f"tambahan dengan sengaja memicu kondisi ini (mis. angkat "
-                f"sensor air, panaskan DHT11, ubah konsentrasi larutan)."
+                f"tambahan dari kondisi sensor riil yang memicu kelas tersebut."
             )
 
     if len(df) < 150:
         print(
             f"PERINGATAN: total {len(df)} baris, masih di bawah syarat "
-            f"minimal 150 baris dari panduan study case."
+            f"minimal 150 baris dari panduan SIC Batch 8."
         )
 
 

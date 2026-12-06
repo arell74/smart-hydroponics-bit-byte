@@ -1,157 +1,196 @@
 """
 predict_service.py
-Jembatan IoT + AI: berlangganan telemetry sensor dari ESP32 lewat MQTT,
-menjalankan model ML untuk memprediksi kondisi (Normal/Waspada/Kritis),
-lalu mengirim balik perintah aktuator (kipas/pompa/buzzer) sesuai hasil
-PREDIKSI MODEL -- bukan berdasarkan ambang batas manual lagi.
+Jembatan IoT + AI: berlangganan telemetry sensor dari ESP32 lewat MQTT
+(`hidroponik/sensor/data`, QoS 0), memuat `hydroponics_model.pkl` satu kali
+saat inisialisasi, memprediksi 4 kelas operasional (Optimal, Perlu_Nutrisi,
+Perlu_Koreksi_pH, Air_Kurang), lalu mengirim balik perintah aktuator &
+pilot lamp ke topik `hidroponik/control/cmd` dengan QoS 1.
 
-Selain itu, skrip ini juga mengelola DOSING NUTRISI OTOMATIS (pompa
-peristaltik) berdasarkan sketsa rancangan dari dosen pembimbing. Dosing
-TIDAK memakai label 3 kelas dari model (Normal/Waspada/Kritis adalah
-status GABUNGAN dari 5 parameter sekaligus, jadi tidak cukup presisi
-untuk tahu PARAMETER MANA yang perlu dikoreksi). Dosing memakai
-pengecekan langsung pada nilai PPM saja, dengan beberapa lapis
-pengaman supaya tidak overdosis:
-  1. Hanya dosing kalau PPM di bawah rentang Normal (< 560).
-  2. Tidak dosing kalau sensor air menunjukkan tandon kritis rendah
-     (larutan terlalu sedikit -- dosing malah membuatnya terlalu pekat).
-  3. Cooldown minimum antar dosing (DOSE_COOLDOWN_SEC) supaya larutan
-     sempat tercampur rata sebelum dibaca ulang.
-  4. Batas maksimum dosing per jam (MAX_DOSES_PER_HOUR) sebagai
-     pengaman kalau sensor TDS rusak/salah baca terus-menerus.
-  5. Firmware sendiri membatasi setiap pulsa maksimum beberapa detik
-     (lihat esp32_hydroponics_ml.ino) -- pengaman ganda.
-
-Jalankan skrip ini terus-menerus selama demo/pengujian berlangsung,
-di terminal terpisah dari dashboard.
+Konfigurasi mendukung environment variables (.env) maupun argumen CLI:
+  MQTT_HOST, MQTT_PORT, MQTT_SENSOR_TOPIC, MQTT_CONTROL_TOPIC, MODEL_PATH
 
 Pemakaian:
-    pip install paho-mqtt scikit-learn joblib pandas
-    python predict_service.py --model model_hidroponik.pkl
+    pip install -r ../requirements.txt
+    python predict_service.py --model hydroponics_model.pkl
 """
 import argparse
 import json
+import os
 import time
 
 import joblib
 import pandas as pd
 import paho.mqtt.client as mqtt
 
-# ---------------- Konfigurasi dosing nutrisi ----------------
-PPM_BATAS_DOSING = 560        # dosing dipicu kalau ppm di bawah ini
-JARAK_AIR_KRITIS = 200        # cm; jangan dosing kalau air sudah sangat rendah
-DOSE_COOLDOWN_SEC = 300       # jeda minimum antar dosing (5 menit)
-MAX_DOSES_PER_HOUR = 6        # batas pengaman tambahan
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass
+
+DEFAULT_FITUR = ["suhu", "hum", "jarak", "ph", "ppm"]
+DOSE_COOLDOWN_SEC = int(os.getenv("DOSE_COOLDOWN_SEC", "300"))
+REFILL_COOLDOWN_SEC = int(os.getenv("REFILL_COOLDOWN_SEC", "120"))
+MAX_DOSES_PER_HOUR = int(os.getenv("MAX_DOSES_PER_HOUR", "6"))
+PH_TARGET_TENGAH = 5.85
 
 
-def tentukan_perintah(label, data):
-    """Aturan pemicu aktuator berdasarkan LABEL hasil prediksi model,
-    bukan ambang batas sensor mentah lagi. Boleh disesuaikan sesuai
-    kebutuhan tim, tapi harus tetap mengacu pada `label`, bukan sensor
-    mentah secara langsung -- supaya syarat 'output dari hasil prediksi,
-    bukan if-else manual' tetap terpenuhi."""
-    if label == "Kritis":
-        kipas = "ON"
-        pompa = "ON" if (data.get("jarak") or 0) >= 180 else "OFF"
-        buzzer = "ON"
-    elif label == "Waspada":
-        kipas = "ON" if (data.get("suhu") or 0) > 32 else "OFF"
-        pompa = "ON" if (data.get("jarak") or 0) > 180 else "OFF"
-        buzzer = "OFF"
-    else:  # Normal
-        kipas, pompa, buzzer = "OFF", "OFF", "OFF"
-    return kipas, pompa, buzzer
+class ActionGuard:
+    """Pengaman cooldown dan batas pulsa per jam per jenis pompa."""
 
+    def __init__(self, cooldown_sec, max_per_hour):
+        self.cooldown_sec = cooldown_sec
+        self.max_per_hour = max_per_hour
+        self.last_ts = 0.0
+        self.riwayat = []
 
-class DosingManager:
-    """Mengelola kapan dosing nutrisi BOLEH dipicu. Dipisah dari
-    tentukan_perintah() karena dosing adalah aksi koreksi presisi
-    (butuh nilai PPM asli + jeda waktu), bukan keputusan klasifikasi."""
-
-    def __init__(self):
-        self.last_dose_ts = 0.0
-        self.riwayat = []  # timestamp dosing dalam 1 jam terakhir
-
-    def evaluasi(self, now, ppm, jarak):
-        if ppm is None:
-            return False, "ppm tidak terbaca"
-        if ppm >= PPM_BATAS_DOSING:
-            return False, "ppm sudah cukup"
-        if jarak is not None and jarak >= JARAK_AIR_KRITIS:
-            return False, "air tandon kritis rendah -- dosing ditunda"
-        sisa_cooldown = DOSE_COOLDOWN_SEC - (now - self.last_dose_ts)
-        if sisa_cooldown > 0:
-            return False, f"cooldown {sisa_cooldown:.0f} detik lagi"
+    def boleh_picu(self, now):
+        sisa = self.cooldown_sec - (now - self.last_ts)
+        if sisa > 0:
+            return False, f"cooldown {sisa:.0f} detik lagi"
         self.riwayat = [t for t in self.riwayat if now - t < 3600]
-        if len(self.riwayat) >= MAX_DOSES_PER_HOUR:
-            return False, "batas maksimum dosing per jam tercapai"
+        if len(self.riwayat) >= self.max_per_hour:
+            return False, "batas maksimum pulsa per jam tercapai"
         return True, "ok"
 
-    def catat_dosing(self, now):
-        self.last_dose_ts = now
+    def catat(self, now):
+        self.last_ts = now
         self.riwayat.append(now)
+
+
+def ekstrak_model_dan_fitur(loaded):
+    """Mendukung model scikit-learn langsung (hydroponics_model.pkl) maupun dict bundel."""
+    if isinstance(loaded, dict) and "model" in loaded:
+        model = loaded["model"]
+        fitur = list(loaded.get("fitur", DEFAULT_FITUR))
+    else:
+        model = loaded
+        fitur = list(getattr(model, "feature_names_in_", DEFAULT_FITUR))
+    return model, fitur
+
+
+def tentukan_perintah_ml(label, data, guards, now):
+    """Memetakan label hasil prediksi model ML menjadi payload perintah aktuator & pilot lamp."""
+    cmd = {
+        "sirkulasi": "ON",
+        "ab_a": "OFF",
+        "ab_b": "OFF",
+        "ph_down": "OFF",
+        "ph_up": "OFF",
+        "refill": "OFF",
+        "pilot_hijau": "OFF",
+        "pilot_kuning": "OFF",
+        "pilot_merah": "OFF",
+    }
+    dosing_triggered = False
+    alasan = "kondisi optimal -- tidak ada dosing"
+
+    if label == "Optimal":
+        cmd["pilot_hijau"] = "ON"
+
+    elif label == "Perlu_Nutrisi":
+        cmd["pilot_kuning"] = "ON"
+        boleh, alasan = guards["nutrisi"].boleh_picu(now)
+        if boleh:
+            cmd["ab_a"] = "PULSE"
+            cmd["ab_b"] = "PULSE"
+            guards["nutrisi"].catat(now)
+            dosing_triggered = True
+            alasan = "pulsa AB Mix A & B dipicu"
+
+    elif label == "Perlu_Koreksi_pH":
+        cmd["pilot_kuning"] = "ON"
+        boleh, alasan = guards["ph"].boleh_picu(now)
+        if boleh:
+            ph_val = data.get("ph")
+            if ph_val is not None and float(ph_val) < PH_TARGET_TENGAH:
+                cmd["ph_up"] = "PULSE"
+                alasan = "pulsa pH+ dipicu"
+            else:
+                cmd["ph_down"] = "PULSE"
+                alasan = "pulsa pH- dipicu"
+            guards["ph"].catat(now)
+            dosing_triggered = True
+
+    elif label == "Air_Kurang":
+        cmd["pilot_merah"] = "ON"
+        cmd["sirkulasi"] = "OFF"
+        boleh, alasan = guards["refill"].boleh_picu(now)
+        if boleh:
+            cmd["refill"] = "PULSE"
+            guards["refill"].catat(now)
+            dosing_triggered = True
+            alasan = "pulsa refill air baku dipicu"
+    else:
+        cmd["pilot_kuning"] = "ON"
+        alasan = f"label tidak dikenal ({label})"
+
+    return cmd, dosing_triggered, alasan
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--host", default="broker.hivemq.com")
-    ap.add_argument("--port", type=int, default=1883)
-    ap.add_argument("--device", default="bitbyte_ml_uniku")
-    ap.add_argument("--model", default="model_hidroponik.pkl")
+    ap.add_argument("--host", default=os.getenv("MQTT_HOST", "broker.hivemq.com"))
+    ap.add_argument("--port", type=int, default=int(os.getenv("MQTT_PORT", "1883")))
+    ap.add_argument("--sensor_topic", default=os.getenv("MQTT_SENSOR_TOPIC", "hidroponik/sensor/data"))
+    ap.add_argument("--control_topic", default=os.getenv("MQTT_CONTROL_TOPIC", "hidroponik/control/cmd"))
+    ap.add_argument("--model", default=os.getenv("MODEL_PATH", "hydroponics_model.pkl"))
     args = ap.parse_args()
 
-    bundel = joblib.load(args.model)
-    model, fitur = bundel["model"], bundel["fitur"]
-    dosing = DosingManager()
+    # Memuat model satu kali saat inisialisasi sebelum masuk ke loop MQTT
+    loaded = joblib.load(args.model)
+    model, fitur = ekstrak_model_dan_fitur(loaded)
+    print(f"[predict_service] model dimuat dari {args.model} | fitur={fitur}")
 
-    base = f"hidroponik/{args.device}/"
-    topic_telemetry = base + "telemetry"
-    topic_pred = base + "prediksi"
+    guards = {
+        "nutrisi": ActionGuard(DOSE_COOLDOWN_SEC, MAX_DOSES_PER_HOUR),
+        "ph": ActionGuard(DOSE_COOLDOWN_SEC, MAX_DOSES_PER_HOUR),
+        "refill": ActionGuard(REFILL_COOLDOWN_SEC, MAX_DOSES_PER_HOUR),
+    }
 
     def on_connect(c, u, flags, rc, props=None):
-        print(f"[predict_service] tersambung, mendengarkan {topic_telemetry}")
-        c.subscribe(topic_telemetry)
+        print(
+            f"[predict_service] tersambung ke {args.host}:{args.port} | "
+            f"subscribe {args.sensor_topic} (QoS 0) -> publish {args.control_topic} (QoS 1)"
+        )
+        c.subscribe(args.sensor_topic, qos=0)
 
     def on_message(c, u, msg):
         try:
             d = json.loads(msg.payload.decode())
         except Exception:
             return
+
         baris = {f: d.get(f) for f in fitur}
         if any(v is None for v in baris.values()):
-            print("[predict_service] lewati: ada sensor error/null di payload")
-            return  # jangan mengarang hasil prediksi dari data tidak lengkap
+            print("[predict_service] lewati: ada fitur sensor null di payload")
+            return
 
         X = pd.DataFrame([baris])
-        label = model.predict(X)[0]
-        proba = float(max(model.predict_proba(X)[0]))
-
-        kipas, pompa, buzzer = tentukan_perintah(label, d)
-
-        c.publish(base + "cmd/kipas", kipas)
-        c.publish(base + "cmd/pompa", pompa)
-        c.publish(base + "cmd/buzzer", buzzer)
+        label = str(model.predict(X)[0])
+        probs = {}
+        if hasattr(model, "predict_proba"):
+            proba_arr = model.predict_proba(X)[0]
+            classes = [str(k) for k in getattr(model, "classes_", [])]
+            probs = {k: round(float(v), 3) for k, v in zip(classes, proba_arr)}
+            proba = float(max(proba_arr))
+        else:
+            proba = 1.0
 
         now = time.time()
-        boleh_dosing, alasan = dosing.evaluasi(now, d.get("ppm"), d.get("jarak"))
-        if boleh_dosing:
-            c.publish(base + "cmd/dosing", "PULSE")
-            dosing.catat_dosing(now)
-            print(f"[dosing] PULSE dipicu (ppm={d.get('ppm')})")
-        elif d.get("ppm") is not None and d["ppm"] < PPM_BATAS_DOSING:
-            # ppm memang rendah tapi dosing ditahan oleh salah satu pengaman
-            print(f"[dosing] ditahan: {alasan} (ppm={d.get('ppm')})")
+        cmd, dosing_triggered, alasan = tentukan_perintah_ml(label, d, guards, now)
 
-        c.publish(topic_pred, json.dumps({
+        payload = {
             "label": label,
             "confidence": round(proba, 3),
-            "dosing_triggered": boleh_dosing,
+            "probs": probs,
+            "dosing_triggered": dosing_triggered,
             "dosing_alasan": alasan,
-        }))
-        print(
-            f"[predict] {baris} -> {label} ({proba:.2f}) | "
-            f"kipas={kipas} pompa={pompa} buzzer={buzzer} dosing={boleh_dosing}"
-        )
+            **cmd,
+        }
+        # QoS 1: perintah aktuator & pilot lamp terjamin terkirim minimal satu kali
+        c.publish(args.control_topic, json.dumps(payload), qos=1)
+        print(f"[predict] {baris} -> {label} ({proba:.2f}) | cmd={cmd} ({alasan})")
 
     try:
         client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)

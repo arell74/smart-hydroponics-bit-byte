@@ -8,7 +8,10 @@ __pycache__/
 # Node.js (jika menjalankan build_report.js di docs/)
 node_modules/
 
-# Streamlit secrets (jangan pernah commit kredensial)
+# Environment & Streamlit secrets (jangan pernah commit kredensial)
+.env
+.env.*
+!.env.example
 .streamlit/secrets.toml
 
 # Dataset uji coba / file sementara

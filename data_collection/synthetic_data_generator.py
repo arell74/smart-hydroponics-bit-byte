@@ -1,12 +1,11 @@
 """
 synthetic_data_generator.py
 
-ALAT BANTU TESTING -- BUKAN dataset final untuk dikumpulkan ke dosen.
+ALAT BANTU TESTING PIPELINE -- BUKAN dataset final untuk dikumpulkan ke dosen.
 
-Panduan study case mewajibkan dataset asli dari sensor (bukan dummy).
-Skrip ini HANYA untuk menguji apakah pipeline train_model.py dan
-dashboard berjalan benar, SEBELUM wiring hardware betul-betul selesai.
-Jangan pernah dipakai sebagai dataset_berlabel.csv yang diserahkan.
+Panduan SIC Batch 8 mewajibkan dataset riil dari pembacaan sensor tandon.
+Skrip ini HANYA untuk menguji pipeline train_model.py dan dashboard berjalan
+dengan skema 4 kelas sebelum pengambilan data sensor riil selesai.
 
 Pemakaian:
     pip install pandas
@@ -17,24 +16,42 @@ import random
 
 import pandas as pd
 
+KELAS = ["Optimal", "Perlu_Nutrisi", "Perlu_Koreksi_pH", "Air_Kurang"]
+
 
 def buat_baris(kelas):
-    if kelas == "Normal":
+    if kelas == "Optimal":
         return dict(
-            suhu=random.uniform(24, 30), hum=random.uniform(45, 60),
-            jarak=random.uniform(120, 170), ph=random.uniform(5.6, 6.4),
-            ppm=random.uniform(600, 800),
+            suhu=round(random.uniform(24.0, 29.5), 1),
+            hum=round(random.uniform(50.0, 68.0), 0),
+            jarak=round(random.uniform(110.0, 175.0), 0),
+            ph=round(random.uniform(5.55, 6.15), 2),
+            ppm=round(random.uniform(580.0, 820.0), 0),
         )
-    if kelas == "Waspada":
+    if kelas == "Perlu_Nutrisi":
         return dict(
-            suhu=random.uniform(33, 35), hum=random.uniform(66, 76),
-            jarak=random.uniform(182, 198), ph=random.uniform(5.3, 5.5),
-            ppm=random.uniform(560, 599),
+            suhu=round(random.uniform(24.5, 30.5), 1),
+            hum=round(random.uniform(50.0, 70.0), 0),
+            jarak=round(random.uniform(115.0, 178.0), 0),
+            ph=round(random.uniform(5.55, 6.15), 2),
+            ppm=round(random.uniform(320.0, 545.0), 0),
         )
+    if kelas == "Perlu_Koreksi_pH":
+        ph_val = random.choice([random.uniform(4.4, 5.4), random.uniform(6.3, 7.6)])
+        return dict(
+            suhu=round(random.uniform(24.5, 31.0), 1),
+            hum=round(random.uniform(50.0, 72.0), 0),
+            jarak=round(random.uniform(115.0, 180.0), 0),
+            ph=round(ph_val, 2),
+            ppm=round(random.uniform(570.0, 830.0), 0),
+        )
+    # Air_Kurang
     return dict(
-        suhu=random.uniform(37, 40), hum=random.uniform(80, 90),
-        jarak=random.uniform(205, 250), ph=random.uniform(4.5, 5.0),
-        ppm=random.uniform(300, 440),
+        suhu=round(random.uniform(25.0, 32.0), 1),
+        hum=round(random.uniform(48.0, 72.0), 0),
+        jarak=round(random.uniform(195.0, 245.0), 0),
+        ph=round(random.uniform(5.3, 6.5), 2),
+        ppm=round(random.uniform(500.0, 860.0), 0),
     )
 
 
@@ -45,15 +62,16 @@ def main():
     args = ap.parse_args()
 
     rows = []
-    for _ in range(args.n):
-        kelas = random.choice(["Normal", "Waspada", "Kritis"])
+    for i in range(args.n):
+        kelas = KELAS[i % len(KELAS)]
         r = buat_baris(kelas)
         r["label"] = kelas
         rows.append(r)
 
+    random.shuffle(rows)
     pd.DataFrame(rows).to_csv(args.out, index=False)
-    print(f"{args.n} baris data SIMULASI disimpan ke {args.out}")
-    print("PERINGATAN: ini cuma untuk uji pipeline, bukan dataset final.")
+    print(f"{args.n} baris data UJI COBA (4 kelas) disimpan ke {args.out}")
+    print("PERINGATAN: hanya untuk tes pipeline, bukan dataset final.")
 
 
 if __name__ == "__main__":
