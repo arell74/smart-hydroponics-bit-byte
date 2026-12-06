@@ -108,6 +108,9 @@ BASE_DIR = Path(__file__).resolve().parent
 ROOT_DIR = BASE_DIR.parent
 HERO_IMAGE_PATH = BASE_DIR / "assets" / "hero_hydroponics.jpg"
 DEFAULT_MODEL_PATHS = [
+    BASE_DIR / "hydroponics_model.pkl",
+    ROOT_DIR / "ml" / "hydroponics_model.pkl",
+    Path("hydroponics_model.pkl"),
     BASE_DIR / "model_hidroponik.pkl",
     ROOT_DIR / "ml" / "model_hidroponik.pkl",
     Path("model_hidroponik.pkl"),
@@ -143,6 +146,8 @@ def init_session_state():
         "mqtt_host": str(get_config("MQTT_HOST", "broker.hivemq.com")),
         "mqtt_port": int(get_config("MQTT_PORT", "1883")),
         "mqtt_dev": str(get_config("MQTT_DEVICE", "bitbyte_ml_uniku")),
+        "mqtt_sensor_topic": str(get_config("MQTT_SENSOR_TOPIC", "hidroponik/sensor/data")),
+        "mqtt_control_topic": str(get_config("MQTT_CONTROL_TOPIC", "hidroponik/control/cmd")),
         "sim_hist": deque(maxlen=500),
         "sim_dosing_count": 0,
         "sim_last_pred": None,
@@ -612,16 +617,22 @@ def find_model_bundle(uploaded_file=None):
 
 
 def predict_with_bundle(sensor_data, bundle, source_name):
-    """Menjalankan prediksi AI/ML dengan model terlatih, atau fallback aturan 4 kelas jika belum ada .pkl."""
+    """Menjalankan prediksi AI/ML dengan model terlatih (raw estimator atau dict), atau fallback 4 kelas."""
     if bundle is not None:
-        fitur = bundle.get("fitur", FITUR_KEYS)
-        model = bundle["model"]
+        if isinstance(bundle, dict) and "model" in bundle:
+            model = bundle["model"]
+            fitur = list(bundle.get("fitur", FITUR_KEYS))
+            kelas_fallback = bundle.get("kelas", [])
+        else:
+            model = bundle
+            fitur = list(getattr(model, "feature_names_in_", FITUR_KEYS))
+            kelas_fallback = []
         X = pd.DataFrame([{k: sensor_data.get(k, 0.0) for k in fitur}])
         label = str(model.predict(X)[0])
         probs = {}
         if hasattr(model, "predict_proba"):
             proba_arr = model.predict_proba(X)[0]
-            classes = [str(c) for c in getattr(model, "classes_", bundle.get("kelas", []))]
+            classes = [str(c) for c in getattr(model, "classes_", kelas_fallback)]
             probs = {c: float(p) for c, p in zip(classes, proba_arr)}
             confidence = float(max(proba_arr))
         else:
@@ -648,15 +659,14 @@ def predict_with_bundle(sensor_data, bundle, source_name):
         "label": label,
         "confidence": 0.90,
         "probs": {label: 0.90},
-        "sumber": "Fallback aturan 4 kelas (model_hidroponik.pkl belum tersedia)",
+        "sumber": "Fallback aturan 4 kelas (hydroponics_model.pkl belum tersedia)",
     }
 
 
 @st.cache_resource
-def mulai_mqtt(host, port, dev):
-    """Membuka koneksi MQTT terpisah per (host, port, dev) agar aman untuk multi-pengguna."""
+def mulai_mqtt(host, port, sensor_topic, control_topic):
+    """Membuka koneksi MQTT (QoS 0 sensor, QoS 1 kontrol) per konfigurasi agar aman multi-pengguna."""
     S = State()
-    base = f"hidroponik/{dev}/"
     cid = "dash_" + uuid.uuid4().hex[:8]
     try:
         client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=cid)
@@ -666,17 +676,17 @@ def mulai_mqtt(host, port, dev):
     def on_connect(c, u, f, rc, p=None):
         with S.lock:
             S.mqtt_ok = True
-        c.subscribe(base + "#")
+        c.subscribe(sensor_topic, qos=0)
+        c.subscribe(control_topic, qos=1)
 
     def on_disconnect(c, u, *a):
         with S.lock:
             S.mqtt_ok = False
 
     def on_message(c, u, msg):
-        topic = msg.topic[len(base):]
         payload = msg.payload.decode(errors="ignore").strip()
         try:
-            if topic == "telemetry":
+            if msg.topic == sensor_topic:
                 d = json.loads(payload)
                 with S.lock:
                     S.last = d
@@ -688,9 +698,9 @@ def mulai_mqtt(host, port, dev):
                         "pred_label": pred.get("label", "Belum diprediksi"),
                         "pred_confidence": pred.get("confidence"),
                         "dosing_alasan": pred.get("dosing_alasan", "-"),
-                        "sumber": "MQTT",
+                        "sumber": "MQTT (QoS 0)",
                     })
-            elif topic == "prediksi":
+            elif msg.topic == control_topic:
                 pred = json.loads(payload)
                 with S.lock:
                     S.pred = pred
@@ -712,7 +722,7 @@ def mulai_mqtt(host, port, dev):
     except Exception:
         with S.lock:
             S.mqtt_ok = False
-    return S, client, base
+    return S, client
 
 
 def data_simulasi(bundle, source_name):
@@ -1292,10 +1302,14 @@ with st.sidebar:
             port_in = st.number_input(
                 "Port", value=int(st.session_state.mqtt_port), min_value=1, max_value=65535, step=1
             )
+            sensor_in = st.text_input("Topik Sensor (QoS 0)", value=st.session_state.mqtt_sensor_topic)
+            ctrl_in = st.text_input("Topik Kontrol (QoS 1)", value=st.session_state.mqtt_control_topic)
             dev_in = st.text_input("ID perangkat", value=st.session_state.mqtt_dev)
             if st.form_submit_button("Terapkan Konfigurasi", width="stretch"):
                 st.session_state.mqtt_host = host_in.strip() or "broker.hivemq.com"
                 st.session_state.mqtt_port = int(port_in)
+                st.session_state.mqtt_sensor_topic = sensor_in.strip() or "hidroponik/sensor/data"
+                st.session_state.mqtt_control_topic = ctrl_in.strip() or "hidroponik/control/cmd"
                 st.session_state.mqtt_dev = dev_in.strip() or "bitbyte_ml_uniku"
                 st.success("Konfigurasi MQTT tersimpan di sesi ini.")
 
@@ -1305,7 +1319,7 @@ with st.sidebar:
         if bundle is not None:
             st.success(f"Aktif: {model_source}")
         else:
-            st.info("Belum ada `model_hidroponik.pkl`. Memakai MQTT / fallback aturan.")
+            st.info("Belum ada `hydroponics_model.pkl`. Memakai MQTT / fallback aturan.")
 
     if st.button("🗑️ Reset Riwayat Sesi", width="stretch"):
         st.session_state.sim_hist.clear()
@@ -1313,10 +1327,11 @@ with st.sidebar:
         st.session_state.manual_preds = []
         st.rerun()
 
-S, client, base = mulai_mqtt(
+S, client = mulai_mqtt(
     st.session_state.mqtt_host,
     st.session_state.mqtt_port,
-    st.session_state.mqtt_dev,
+    st.session_state.mqtt_sensor_topic,
+    st.session_state.mqtt_control_topic,
 )
 
 # Baris aksi cepat di kanan atas (serasi dengan gaya pill referensi)
