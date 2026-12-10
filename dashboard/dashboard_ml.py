@@ -159,10 +159,20 @@ def init_session_state():
         "trend_metric": "Semua (Normalisasi)",
         "trend_minutes": 15,
         "active_menu": "monitoring",
+        "control_mode": "AUTO",
+        "manual_actuators": {
+            "sirkulasi": 1,
+            "ab_a": 0,
+            "ab_b": 0,
+            "ph_down": 0,
+            "ph_up": 0,
+            "refill": 0,
+            "pilot_hijau": 0,
+            "pilot_kuning": 1,
+            "pilot_merah": 0,
+        },
+        "manual_cmd_log": [],
         "ai_messages": [],
-        "ai_provider": "Gemini API",
-        "ollama_url": str(get_config("OLLAMA_URL", "http://localhost:11434")),
-        "ollama_model": str(get_config("OLLAMA_MODEL", "llama3.2")),
     }
     for key, val in defaults.items():
         if key not in st.session_state:
@@ -810,16 +820,26 @@ def render_hero_banner(simulasi, mqtt_ok, d, pred, dev_id):
     ph_txt = f"{d['ph']:.2f}" if d and d.get("ph") is not None else "-"
     ppm_txt = f"{d['ppm']:.0f} ppm" if d and d.get("ppm") is not None else "-"
 
+    mode_ctrl = st.session_state.get("control_mode", "AUTO")
+    mode_badge = "🤖 Mode AUTO (ML)" if mode_ctrl == "AUTO" else "🛠️ Mode MANUAL (Operator)"
+    mode_bg = "#E3F3E8" if mode_ctrl == "AUTO" else "#FEF3C7"
+    mode_fg = "#12944E" if mode_ctrl == "AUTO" else "#B45309"
+
     render_html(f"""
     <div class="hero-shell" style="{bg_style}">
         <div class="hero-top-row">
             <div class="hero-greeting">
                 <h2>Smart Hydroponics ML · Selada 🌱</h2>
                 <p>Pemantauan sensor real-time, prediksi AI/ML, dan dosing nutrisi otomatis · Tim Bit&Byte</p>
-                <span class="status-pill">
-                    <span class="dot" style="background:{dot_color};"></span>
-                    {conn_text}
-                </span>
+                <div style="display:flex; gap:8px; flex-wrap:wrap; margin-top:10px;">
+                    <span class="status-pill" style="margin-top:0;">
+                        <span class="dot" style="background:{dot_color};"></span>
+                        {conn_text}
+                    </span>
+                    <span class="status-pill" style="margin-top:0; background:{mode_bg}; color:{mode_fg};">
+                        {mode_badge}
+                    </span>
+                </div>
             </div>
             <div class="floating-unit-card">
                 <div class="floating-unit-head">
@@ -1176,20 +1196,156 @@ def render_export_buttons(df, prefix="hidroponik_data", key_prefix="exp"):
         )
 
 
-def render_live_section(simulasi, S, bundle, model_source, metrik, menit):
-    """Merender tampilan utama bergaya referensi: Hero -> KPI Cards -> Donut + Tren -> Tabel."""
+def kirim_perintah_manual(client, mqtt_ok, simulasi, payload_dict, deskripsi):
+    """Mengirim perintah kontrol manual (QoS 1) atau memperbarui state simulasi lokal."""
+    st.session_state.manual_actuators.update({
+        k: (1 if v in ("ON", "PULSE", 1) else 0)
+        for k, v in payload_dict.items()
+        if k in st.session_state.manual_actuators
+    })
+    if payload_dict.get("stop_all") == "ON":
+        for k in ["ab_a", "ab_b", "ph_down", "ph_up", "refill"]:
+            st.session_state.manual_actuators[k] = 0
+
+    full_payload = {
+        "mode": st.session_state.control_mode,
+        "origin": "manual",
+        **payload_dict,
+    }
+    terkirim_mqtt = False
+    if not simulasi and mqtt_ok and client is not None:
+        try:
+            client.publish(
+                st.session_state.mqtt_control_topic,
+                json.dumps(full_payload),
+                qos=1,
+            )
+            terkirim_mqtt = True
+        except Exception:
+            terkirim_mqtt = False
+
+    st.session_state.manual_cmd_log.append({
+        "Waktu": datetime.now().strftime("%H:%M:%S"),
+        "Mode": st.session_state.control_mode,
+        "Aksi": deskripsi,
+        "Kirim": "MQTT QoS 1" if terkirim_mqtt else ("Simulasi Lokal" if simulasi else "Lokal (MQTT belum siap)"),
+    })
+
+
+def render_manual_control_panel(client, mqtt_ok, simulasi):
+    """Panel kontrol manual operator saat mode MANUAL aktif."""
+    ma = st.session_state.manual_actuators
+    with st.container(border=True):
+        h1, h2 = st.columns([2.2, 1.0], vertical_alignment="center")
+        with h1:
+            st.subheader("🛠️ Panel Kontrol Manual Operator")
+            st.caption(
+                "Mode MANUAL aktif — prediksi model ML tetap dipantau, namun seluruh pompa & pilot lamp "
+                "mengikuti perintah langsung operator (tetap dibatasi hard-cap pulsa pengaman 3–5 detik di ESP32)."
+            )
+        with h2:
+            if st.button("🤖 Kembalikan ke Mode AUTO (ML)", type="primary", width="stretch", key="btn_back_auto"):
+                st.session_state.control_mode = "AUTO"
+                st.session_state.radio_control_mode = "AUTO"
+                kirim_perintah_manual(client, mqtt_ok, simulasi, {"mode": "AUTO"}, "Switch ke Mode AUTO (ML)")
+                st.rerun()
+
+        c1, c2, c3, c4 = st.columns(4)
+        with c1:
+            sirk_is_on = ma.get("sirkulasi", 1) == 1
+            lbl_sirk = "⚪ Matikan Sirkulasi AC" if sirk_is_on else "🟢 Nyalakan Sirkulasi AC"
+            if st.button(lbl_sirk, width="stretch", key="man_sirk"):
+                nxt = "OFF" if sirk_is_on else "ON"
+                kirim_perintah_manual(client, mqtt_ok, simulasi, {"sirkulasi": nxt}, f"Pompa Sirkulasi AC -> {nxt}")
+                st.rerun()
+        with c2:
+            if st.button("💧 Pulsa AB Mix A (3 dtk)", width="stretch", key="man_aba"):
+                kirim_perintah_manual(client, mqtt_ok, simulasi, {"ab_a": "PULSE"}, "Pulsa Nutrisi AB Mix A")
+                st.toast("Pulsa AB Mix A dipicu!")
+        with c3:
+            if st.button("💧 Pulsa AB Mix B (3 dtk)", width="stretch", key="man_abb"):
+                kirim_perintah_manual(client, mqtt_ok, simulasi, {"ab_b": "PULSE"}, "Pulsa Nutrisi AB Mix B")
+                st.toast("Pulsa AB Mix B dipicu!")
+        with c4:
+            if st.button("💧 Pulsa AB Mix A + B", width="stretch", key="man_abab"):
+                kirim_perintah_manual(
+                    client, mqtt_ok, simulasi,
+                    {"ab_a": "PULSE", "ab_b": "PULSE"},
+                    "Pulsa Nutrisi AB Mix A & B",
+                )
+                st.toast("Pulsa AB Mix A & B dipicu!")
+
+        c5, c6, c7, c8 = st.columns(4)
+        with c5:
+            if st.button("🧪 Pulsa pH Down (pH-)", width="stretch", key="man_phd"):
+                kirim_perintah_manual(client, mqtt_ok, simulasi, {"ph_down": "PULSE"}, "Pulsa Koreksi pH-")
+                st.toast("Pulsa pH Down dipicu!")
+        with c6:
+            if st.button("🧪 Pulsa pH Up (pH+)", width="stretch", key="man_phu"):
+                kirim_perintah_manual(client, mqtt_ok, simulasi, {"ph_up": "PULSE"}, "Pulsa Koreksi pH+")
+                st.toast("Pulsa pH Up dipicu!")
+        with c7:
+            if st.button("🌊 Pulsa Refill Air (5 dtk)", width="stretch", key="man_ref"):
+                kirim_perintah_manual(client, mqtt_ok, simulasi, {"refill": "PULSE"}, "Pulsa Refill Air Baku")
+                st.toast("Pulsa Refill Air dipicu!")
+        with c8:
+            if st.button("🛑 Stop Semua Pulsa", type="primary", width="stretch", key="man_stop"):
+                kirim_perintah_manual(client, mqtt_ok, simulasi, {"stop_all": "ON"}, "Emergency Stop Semua Pulsa")
+                st.warning("Perintah hentikan semua pulsa dikirim.")
+
+        p1, p2, p3, p4 = st.columns([1, 1, 1, 1.5], vertical_alignment="center")
+        if p1.button("🟢 Pilot Hijau", width="stretch", key="man_ph"):
+            kirim_perintah_manual(
+                client, mqtt_ok, simulasi,
+                {"pilot_hijau": "ON", "pilot_kuning": "OFF", "pilot_merah": "OFF"},
+                "Pilot Lamp -> Hijau",
+            )
+            st.rerun()
+        if p2.button("🟡 Pilot Kuning", width="stretch", key="man_pk"):
+            kirim_perintah_manual(
+                client, mqtt_ok, simulasi,
+                {"pilot_hijau": "OFF", "pilot_kuning": "ON", "pilot_merah": "OFF"},
+                "Pilot Lamp -> Kuning",
+            )
+            st.rerun()
+        if p3.button("🔴 Pilot Merah", width="stretch", key="man_pm"):
+            kirim_perintah_manual(
+                client, mqtt_ok, simulasi,
+                {"pilot_hijau": "OFF", "pilot_kuning": "OFF", "pilot_merah": "ON"},
+                "Pilot Lamp -> Merah",
+            )
+            st.rerun()
+        with p4:
+            if st.session_state.manual_cmd_log:
+                last_log = st.session_state.manual_cmd_log[-1]
+                st.caption(f"Log terakhir: **{last_log['Waktu']}** · {last_log['Aksi']} ({last_log['Kirim']})")
+
+        if st.session_state.manual_cmd_log:
+            with st.expander("📜 Riwayat Perintah Manual (Sesi Ini)", expanded=False):
+                st.dataframe(
+                    pd.DataFrame(reversed(st.session_state.manual_cmd_log[-10:])),
+                    width="stretch",
+                    hide_index=True,
+                )
+
+
+def render_live_section(simulasi, S, bundle, model_source, metrik, menit, client):
+    """Merender tampilan utama bergaya referensi: Hero -> KPI Cards -> Manual Panel (jika MANUAL) -> Donut + Tren -> Tabel."""
     if simulasi:
         d, pred = data_simulasi(bundle, model_source)
+        if st.session_state.control_mode == "MANUAL":
+            d.update(st.session_state.manual_actuators)
+            pred["dosing_alasan"] = "Mode MANUAL aktif -- kendali operator"
         row = {
             "ts": datetime.now(),
             **d,
             "pred_label": pred["label"],
             "pred_confidence": pred["confidence"],
             "dosing_alasan": pred["dosing_alasan"],
-            "sumber": "Simulasi",
+            "sumber": f"Simulasi ({st.session_state.control_mode})",
         }
         st.session_state.sim_hist.append(row)
-        if pred["dosing_triggered"]:
+        if pred["dosing_triggered"] and st.session_state.control_mode == "AUTO":
             st.session_state.sim_dosing_count += 1
         st.session_state.sim_last_pred = pred
         dosing_count = st.session_state.sim_dosing_count
@@ -1213,6 +1369,9 @@ def render_live_section(simulasi, S, bundle, model_source, metrik, menit):
             }
 
     render_hero_banner(simulasi, mqtt_ok, d, pred, st.session_state.mqtt_dev)
+
+    if st.session_state.control_mode == "MANUAL":
+        render_manual_control_panel(client, mqtt_ok, simulasi)
 
     if d:
         render_kpi_grid(d, pred, dosing_count)
@@ -1250,13 +1409,20 @@ def render_live_section(simulasi, S, bundle, model_source, metrik, menit):
 
 
 @st.fragment(run_every=2)
-def live_fragment_auto(simulasi, S, bundle, model_source, metrik, menit):
-    render_live_section(simulasi, S, bundle, model_source, metrik, menit)
+def live_fragment_auto(simulasi, S, bundle, model_source, metrik, menit, client):
+    render_live_section(simulasi, S, bundle, model_source, metrik, menit, client)
 
 
 # ======================== UI UTAMA ========================
 init_session_state()
 inject_custom_css()
+
+S, client = mulai_mqtt(
+    st.session_state.mqtt_host,
+    st.session_state.mqtt_port,
+    st.session_state.mqtt_sensor_topic,
+    st.session_state.mqtt_control_topic,
+)
 
 with st.sidebar:
     st.markdown("### 🌱 Bit&Byte AIoT")
@@ -1267,7 +1433,7 @@ with st.sidebar:
         ("monitoring", "🏠  Ringkasan & Monitoring"),
         ("uji_ml", "🤖  Uji Prediksi AI/ML"),
         ("tabel_export", "📊  Tabel Data & Export"),
-        ("ai_assistant", "💬  AI Assistant (LLM)"),
+        ("ai_assistant", "💬  AI Assistant (Gemini)"),
     ]
     for nav_id, nav_label in nav_items:
         is_active = st.session_state.active_menu == nav_id
@@ -1279,6 +1445,30 @@ with st.sidebar:
         ):
             st.session_state.active_menu = nav_id
             st.rerun()
+
+    st.divider()
+    st.markdown("**🎛️ Mode Kontrol Sistem**")
+    if "radio_control_mode" not in st.session_state:
+        st.session_state.radio_control_mode = st.session_state.control_mode
+    mode_pilihan = st.radio(
+        "Pilih mode operasi",
+        ["AUTO", "MANUAL"],
+        horizontal=True,
+        format_func=lambda m: "🤖 AUTO (ML)" if m == "AUTO" else "🛠️ MANUAL",
+        key="radio_control_mode",
+    )
+    if mode_pilihan != st.session_state.control_mode:
+        st.session_state.control_mode = mode_pilihan
+        with S.lock:
+            _mqtt_ok = S.mqtt_ok
+        kirim_perintah_manual(
+            client,
+            _mqtt_ok,
+            st.session_state.get("toggle_simulasi", False),
+            {"mode": mode_pilihan},
+            f"Switch ke Mode {mode_pilihan}",
+        )
+        st.rerun()
 
     st.divider()
     simulasi = st.toggle("Mode Simulasi (tanpa hardware)", value=False, key="toggle_simulasi")
@@ -1331,14 +1521,8 @@ with st.sidebar:
         st.session_state.sim_hist.clear()
         st.session_state.sim_dosing_count = 0
         st.session_state.manual_preds = []
+        st.session_state.manual_cmd_log = []
         st.rerun()
-
-S, client = mulai_mqtt(
-    st.session_state.mqtt_host,
-    st.session_state.mqtt_port,
-    st.session_state.mqtt_sensor_topic,
-    st.session_state.mqtt_control_topic,
-)
 
 # Baris aksi cepat di kanan atas (serasi dengan gaya pill referensi)
 top_l, top_b1, top_b2 = st.columns([2.6, 0.85, 0.85], vertical_alignment="center")
@@ -1347,7 +1531,7 @@ with top_l:
         "monitoring": "Ringkasan & Pemantauan Real-Time",
         "uji_ml": "Uji Prediksi Model AI/ML (Input Form)",
         "tabel_export": "Tabel Riwayat Lengkap & Export Data",
-        "ai_assistant": "AI Assistant Agronomi (Gemini / Ollama)",
+        "ai_assistant": "AI Assistant Agronomi (Gemini)",
     }.get(st.session_state.active_menu, "Ringkasan")
     st.caption(f"🌱 Smart Hydroponics AIoT · **{judul_halaman}**")
 with top_b1:
@@ -1371,9 +1555,9 @@ with top_b2:
 
 if st.session_state.active_menu == "monitoring":
     if auto_refresh:
-        live_fragment_auto(simulasi, S, bundle, model_source, metrik, menit)
+        live_fragment_auto(simulasi, S, bundle, model_source, metrik, menit, client)
     else:
-        render_live_section(simulasi, S, bundle, model_source, metrik, menit)
+        render_live_section(simulasi, S, bundle, model_source, metrik, menit, client)
 
 elif st.session_state.active_menu == "uji_ml":
     with st.container(border=True):
@@ -1590,8 +1774,8 @@ elif st.session_state.active_menu == "ai_assistant":
             baris.append(f"Ringkasan historis ({len(df_ctx)} data): {', '.join(ringkas)} | Distribusi label: {dist}")
         return "\n".join(baris)
 
-    def panggil_llm(pertanyaan, konteks, provider, api_key, ollama_url, ollama_model):
-        """Memanggil Gemini API atau Ollama lokal dengan batas keamanan anti-halusinasi."""
+    def panggil_gemini(pertanyaan, konteks, api_key):
+        """Memanggil Gemini API (gemini-2.5-flash) dengan batas keamanan anti-halusinasi."""
         system_msg = (
             "Anda adalah AI Assistant agronomi untuk proyek Smart Hydroponics Selada (Bit&Byte). "
             "Jawab dalam Bahasa Indonesia yang jelas, ringkas, dan praktis. "
@@ -1600,70 +1784,40 @@ elif st.session_state.active_menu == "ai_assistant":
             "Jika data belum tersedia, sampaikan secara jujur.\n\n"
             f"KONTEKS AKTUAL:\n{konteks}"
         )
-        if provider == "Gemini API":
-            if not api_key:
-                return None, "GEMINI_API_KEY belum diisi (atur di .env / st.secrets atau masukkan di kolom kunci sementara)."
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={api_key}"
-            payload = {
-                "system_instruction": {"parts": [{"text": system_msg}]},
-                "contents": [{"role": "user", "parts": [{"text": pertanyaan}]}],
-            }
-            resp = requests.post(url, json=payload, timeout=20)
-            if resp.status_code != 200:
-                return None, f"Gemini API mengembalikan status {resp.status_code}: {resp.text[:200]}"
-            data = resp.json()
-            teks = data["candidates"][0]["content"]["parts"][0]["text"]
-            return teks, None
-
-        # Ollama Lokal
-        url = ollama_url.rstrip("/") + "/api/chat"
+        if not api_key:
+            return None, "GEMINI_API_KEY belum diisi (atur di .env / st.secrets atau masukkan di kolom kunci sementara)."
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={api_key}"
         payload = {
-            "model": ollama_model,
-            "stream": False,
-            "messages": [
-                {"role": "system", "content": system_msg},
-                {"role": "user", "content": pertanyaan},
-            ],
+            "system_instruction": {"parts": [{"text": system_msg}]},
+            "contents": [{"role": "user", "parts": [{"text": pertanyaan}]}],
         }
-        resp = requests.post(url, json=payload, timeout=30)
+        resp = requests.post(url, json=payload, timeout=20)
         if resp.status_code != 200:
-            return None, f"Ollama mengembalikan status {resp.status_code}: {resp.text[:200]}"
+            return None, f"Gemini API mengembalikan status {resp.status_code}: {resp.text[:200]}"
         data = resp.json()
-        return data.get("message", {}).get("content", ""), None
+        teks = data["candidates"][0]["content"]["parts"][0]["text"]
+        return teks, None
 
     with st.container(border=True):
-        st.subheader("💬 AI Assistant Agronomi (Gemini API / Ollama)")
+        st.subheader("💬 AI Assistant Agronomi (Gemini 2.5 Flash)")
         st.caption(
             "Tanyakan kondisi larutan nutrisi selada atau hasil prediksi ML dalam bahasa alami. "
-            "Jika layanan LLM/internet mati, sistem inti ML & aktuator tetap berjalan normal."
+            "Jika layanan Gemini/internet mati, sistem inti ML & aktuator tetap berjalan normal."
         )
 
-        col_p1, col_p2 = st.columns([1.0, 1.4])
-        provider = col_p1.radio(
-            "Penyedia LLM",
-            ["Gemini API", "Ollama (Lokal)"],
-            horizontal=True,
-            key="ai_provider",
-        )
         env_gemini_key = str(get_config("GEMINI_API_KEY", ""))
-        temp_api_key = ""
-        if provider == "Gemini API":
-            if env_gemini_key:
-                col_p2.success("GEMINI_API_KEY terbaca dari `.env` / `st.secrets`.")
-                temp_api_key = env_gemini_key
-            else:
-                temp_api_key = col_p2.text_input(
-                    "GEMINI_API_KEY sementara (opsional, tidak disimpan ke file)",
-                    type="password",
-                    placeholder="Atau isi GEMINI_API_KEY di .env / st.secrets",
-                )
+        if env_gemini_key:
+            st.success("GEMINI_API_KEY terbaca dari `.env` / `st.secrets`.")
+            temp_api_key = env_gemini_key
         else:
-            o_c1, o_c2 = col_p2.columns(2)
-            st.session_state.ollama_url = o_c1.text_input("URL Ollama", value=st.session_state.ollama_url)
-            st.session_state.ollama_model = o_c2.text_input("Model Ollama", value=st.session_state.ollama_model)
+            temp_api_key = st.text_input(
+                "GEMINI_API_KEY sementara (opsional, tidak disimpan ke file)",
+                type="password",
+                placeholder="Atau isi GEMINI_API_KEY di .env / st.secrets",
+            )
 
         konteks_sekarang = bangun_konteks_ai()
-        with st.expander("📋 Lihat Konteks Sensor & ML yang Dikirim ke LLM", expanded=False):
+        with st.expander("📋 Lihat Konteks Sensor & ML yang Dikirim ke Gemini", expanded=False):
             st.code(konteks_sekarang, language="text")
 
     with st.container(border=True):
@@ -1691,16 +1845,9 @@ elif st.session_state.active_menu == "ai_assistant":
         if pertanyaan_final:
             st.session_state.ai_messages.append({"role": "user", "content": pertanyaan_final})
             try:
-                jawaban, err = panggil_llm(
-                    pertanyaan_final,
-                    konteks_sekarang,
-                    provider,
-                    temp_api_key,
-                    st.session_state.ollama_url,
-                    st.session_state.ollama_model,
-                )
+                jawaban, err = panggil_gemini(pertanyaan_final, konteks_sekarang, temp_api_key)
             except Exception as exc:
-                jawaban, err = None, f"Koneksi ke {provider} gagal (offline/timeout): {exc}"
+                jawaban, err = None, f"Koneksi ke Gemini API gagal (offline/timeout): {exc}"
 
             if err:
                 st.warning(f"⚠️ {err}")

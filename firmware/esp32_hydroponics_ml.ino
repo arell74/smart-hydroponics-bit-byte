@@ -124,6 +124,7 @@ PulsaPompa pompaRefill = {PIN_RELAY_REFILL,  false, 0, REFILL_PULSA_MS, "Refill_
 
 bool sirkulasiOn = true; // Sirkulasi closed-loop default aktif saat tandon aman
 bool pilotHijau = false, pilotKuning = false, pilotMerah = false;
+bool modeManual = false; // false = AUTO (ML), true = MANUAL (Operator override)
 unsigned long lastCmdSirkulasi = 0, lastCmdPilot = 0;
 
 // ---------------- State Sensor & HMI ----------------
@@ -273,6 +274,24 @@ void onMqttMessage(char* topic, byte* payload, unsigned int len) {
   String lbl = ambilJsonNilai(p, "label");
   if (lbl.length() > 0) lastPredLabel = lbl;
 
+  String modeStr = ambilJsonNilai(p, "mode");
+  if (modeStr == "MANUAL") {
+    modeManual = true;
+    Serial.println("[MODE] Beralih ke MANUAL (Operator override)");
+  } else if (modeStr == "AUTO") {
+    modeManual = false;
+    Serial.println("[MODE] Beralih ke AUTO (Kendali Model ML)");
+  }
+
+  String origin = ambilJsonNilai(p, "origin");
+  if (ambilJsonNilai(p, "stop_all") == "ON") {
+    hentikanSemuaDosing();
+  }
+
+  // Perintah ML hanya dijalankan saat mode AUTO; perintah operator hanya saat mode MANUAL
+  bool bolehEksekusi = (!modeManual && origin != "manual") || (modeManual && origin == "manual");
+  if (!bolehEksekusi) return;
+
   String vSirk = ambilJsonNilai(p, "sirkulasi");
   if (vSirk == "ON")  { sirkulasiOn = true;  lastCmdSirkulasi = now; }
   if (vSirk == "OFF") { sirkulasiOn = false; lastCmdSirkulasi = now; }
@@ -350,7 +369,7 @@ void tampilkanLcd() {
     lcd.setCursor(0, 1);
     lcd.print("Rf:"); lcd.print(pompaRefill.aktif);
     lcd.print(" Sr:"); lcd.print(sirkulasiOn);
-    lcd.print(" L:");
+    lcd.print(modeManual ? " MAN " : " AUT ");
     lcd.print(pilotHijau ? "H" : (pilotKuning ? "K" : (pilotMerah ? "M" : "-")));
   } else {
     lcd.setCursor(0, 0);
@@ -404,6 +423,7 @@ void publikasikanTelemetry() {
   j += "\"pilot_hijau\":"  + String(pilotHijau ? 1 : 0) + ",";
   j += "\"pilot_kuning\":" + String(pilotKuning ? 1 : 0) + ",";
   j += "\"pilot_merah\":"  + String(pilotMerah ? 1 : 0) + ",";
+  j += "\"mode\":\"" + String(modeManual ? "MANUAL" : "AUTO") + "\",";
   j += "\"rssi\":"   + String(WiFi.RSSI()) + ",";
   j += "\"uptime\":" + String(millis() / 1000);
   j += "}";

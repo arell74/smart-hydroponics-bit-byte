@@ -147,18 +147,27 @@ def main():
         "ph": ActionGuard(DOSE_COOLDOWN_SEC, MAX_DOSES_PER_HOUR),
         "refill": ActionGuard(REFILL_COOLDOWN_SEC, MAX_DOSES_PER_HOUR),
     }
+    state = {"mode": "AUTO"}
 
     def on_connect(c, u, flags, rc, props=None):
         print(
             f"[predict_service] tersambung ke {args.host}:{args.port} | "
-            f"subscribe {args.sensor_topic} (QoS 0) -> publish {args.control_topic} (QoS 1)"
+            f"subscribe {args.sensor_topic} (QoS 0) & {args.control_topic} (QoS 1)"
         )
         c.subscribe(args.sensor_topic, qos=0)
+        c.subscribe(args.control_topic, qos=1)
 
     def on_message(c, u, msg):
         try:
             d = json.loads(msg.payload.decode())
         except Exception:
+            return
+
+        # Tangani perpindahan mode AUTO/MANUAL dari operator (abaikan echo origin="ml")
+        if msg.topic == args.control_topic:
+            if d.get("origin") == "manual" and d.get("mode") in ("AUTO", "MANUAL"):
+                state["mode"] = d["mode"]
+                print(f"[predict_service] Mode sistem diubah ke: {state['mode']}")
             return
 
         baris = {f: d.get(f) for f in fitur}
@@ -177,10 +186,26 @@ def main():
         else:
             proba = 1.0
 
+        if state["mode"] == "MANUAL":
+            payload = {
+                "mode": "MANUAL",
+                "origin": "ml",
+                "label": label,
+                "confidence": round(proba, 3),
+                "probs": probs,
+                "dosing_triggered": False,
+                "dosing_alasan": "Mode MANUAL aktif -- aktuator dikendalikan operator",
+            }
+            c.publish(args.control_topic, json.dumps(payload), qos=1)
+            print(f"[predict][MANUAL] {baris} -> {label} ({proba:.2f}) | aktuator di-skip")
+            return
+
         now = time.time()
         cmd, dosing_triggered, alasan = tentukan_perintah_ml(label, d, guards, now)
 
         payload = {
+            "mode": "AUTO",
+            "origin": "ml",
             "label": label,
             "confidence": round(proba, 3),
             "probs": probs,
@@ -190,7 +215,7 @@ def main():
         }
         # QoS 1: perintah aktuator & pilot lamp terjamin terkirim minimal satu kali
         c.publish(args.control_topic, json.dumps(payload), qos=1)
-        print(f"[predict] {baris} -> {label} ({proba:.2f}) | cmd={cmd} ({alasan})")
+        print(f"[predict][AUTO] {baris} -> {label} ({proba:.2f}) | cmd={cmd} ({alasan})")
 
     try:
         client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
