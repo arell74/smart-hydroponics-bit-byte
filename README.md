@@ -16,7 +16,7 @@ Dikembangkan oleh **Tim Bit&Byte** — *Samsung Innovation Campus Batch 8 (Unive
 - **Dashboard Interaktif Streamlit (`dashboard/dashboard_ml.py`):**
   - **Indikator, Grafik, & Tabel:** Kartu KPI Suhu Air, Jarak Ultrasonik, & Kapasitas Air (%), *donut gauge* *confidence* & status 3 pompa, grafik tren Plotly interaktif, kalibrasi ukuran tandon di sidebar, dan tabel riwayat terfilter.
   - **Mode AUTO (ML) & Mode MANUAL:** Operator bisa beralih antara kendali model ML dan kontrol manual tiap pompa secara langsung lewat MQTT QoS 1.
-  - **Uji Prediksi AI/ML & Export:** Mendukung prediksi *live* via MQTT, pemuatan/unggah model `.pkl`, **Mode Simulasi** tanpa hardware, form uji prediksi manual, AI Assistant (Gemini), dan export **CSV** & **JSON**.
+  - **Uji Prediksi AI/ML & Export:** Mendukung prediksi *live* via MQTT, pemuatan/unggah model `.pkl`, **Mode Hardware**, form uji prediksi manual, AI Assistant (Gemini), dan export **CSV** & **JSON**.
 
 ---
 
@@ -80,7 +80,7 @@ pip install -r requirements.txt
 ```bash
 streamlit run dashboard/dashboard_ml.py
 ```
-Buka `http://localhost:8501`. Jika perangkat ESP32 belum terhubung, aktifkan **Mode Simulasi (tanpa hardware)** di sidebar atau gunakan menu **🤖 Uji Prediksi AI/ML** untuk menguji input sensor secara manual.
+Buka `http://localhost:8501`. Jika perangkat ESP32 belum terhubung, aktifkan **Mode Hardware** di sidebar atau gunakan menu **🤖 Uji Prediksi AI/ML** untuk menguji input sensor secara manual.
 
 ### 3. Menjalankan Pipeline Hardware + ML Lengkap
 1. **Flash Firmware ESP32:** Buka `firmware/esp32_hydroponics_ml.ino` di Arduino IDE, install library `PubSubClient`, `LiquidCrystal_I2C`, `OneWire`, dan `DallasTemperature`, isi `WIFI_SSID`, `WIFI_PASSWORD`, dan pastikan `ID_PERANGKAT` unik, lalu upload ke ESP32.

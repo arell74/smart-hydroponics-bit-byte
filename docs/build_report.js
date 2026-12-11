@@ -133,11 +133,11 @@ children.push(
   bullet("Bagaimana mengklasifikasikan kondisi larutan hidroponik selada (pH, PPM, level air, dan suhu/kelembapan) menggunakan Machine Learning, bukan logika if-else manual di ESP32?"),
   bullet("Bagaimana mencegah interferensi listrik (ground loop) antara probe pH H-101, sensor TDS, dan pompa AC 220V di dalam satu tandon?"),
   bullet("Bagaimana memisahkan jalur dosing Nutrisi AB Mix A dan AB Mix B serta koreksi pH-/pH+ secara otomatis tanpa risiko overdosis?"),
-  bullet("Bagaimana menyajikan monitoring real-time, simulasi, export data, dan AI Assistant berbasis LLM di dashboard Streamlit?"),
+  bullet("Bagaimana menyajikan monitoring real-time, mode hardware, export data, dan AI Assistant berbasis LLM di dashboard Streamlit?"),
   h2("2.2 Target Output & Indikator Keberhasilan"),
   bullet("Model klasifikasi 4 kelas (Optimal, Perlu_Nutrisi, Perlu_Koreksi_pH, Air_Kurang) dengan perbandingan 4 kandidat model (Random Forest, Decision Tree, KNN, Logistic Regression) terdokumentasi dan tersimpan ke hydroponics_model.pkl."),
   bullet("Pipeline end-to-end: Sensor (terisolasi) -> MQTT QoS 0 (hidroponik/sensor/data) -> Live ML Inference -> MQTT QoS 1 (hidroponik/control/cmd) -> Relay 8-Channel + 3 Pilot Lamp + LCD 16x2 + Dashboard Streamlit."),
-  bullet("Dashboard Streamlit dengan indikator, grafik tren, tabel terfilter, form input & session_state, Mode Simulasi, export CSV/JSON, serta AI Assistant (Gemini API / Ollama)."),
+  bullet("Dashboard Streamlit dengan indikator, grafik tren, tabel terfilter, form input & session_state, Mode Hardware, export CSV/JSON, serta AI Assistant (Gemini API / Ollama)."),
   h2("2.3 Komponen Input & Output"),
   bullet("Input: Probe pH H-101 (BNC, kalibrasi 3 titik), sensor TDS/EC, ultrasonik HC-SR04, DHT11 (opsional), dan tombol navigasi panel (SET, UP, DOWN, RST)."),
   bullet("Output: Relay 8-Channel (Pompa Sirkulasi AC 220V, Pompa Peristaltik AB Mix A, AB Mix B, pH-, pH+, Pompa Refill Air), 3 Pilot Lamp (Hijau, Kuning, Merah), LCD 16x2 I2C, dan Dashboard Streamlit."),
@@ -249,7 +249,7 @@ children.push(
   h2("7.3 Dashboard Streamlit & AI Assistant (dashboard_ml.py)"),
   p(
     "Menampilkan indikator KPI sensor, status aktuator & pilot lamp, donut gauge confidence, grafik tren " +
-    "Plotly, tabel terfilter, form input uji prediksi (session_state), Mode Simulasi, export CSV/JSON, " +
+    "Plotly, tabel terfilter, form input uji prediksi (session_state), Mode Hardware, export CSV/JSON, " +
     "serta AI Assistant berbasis Gemini API / Ollama yang terhubung ke konteks sensor dan prediksi ML aktual."
   ),
 );
@@ -287,7 +287,7 @@ children.push(
       ["TC-05", "Air Tandon Kurang", "Jarak air >= 190 cm", "[ISI]", "Pilot Merah ON, pompa refill aktif, dosing ditahan", "[ISI]"],
       ["TC-06", "Isolasi Listrik pH-TDS", "Pembacaan pH vs TDS di tandon", "-", "Nilai pH stabil saat modul TDS diputus bergantian", "[ISI]"],
       ["TC-07", "Pengaman Cooldown & Pulsa", "Perintah berturut-turut < 5 menit", "-", "Pulsa ditahan cooldown; hard cap 3 detik di ESP32", "[ISI]"],
-      ["TC-08", "Dashboard Simulasi & Export", "Toggle simulasi + uji form + export", "-", "Grafik, tabel, indikator, dan CSV/JSON berjalan normal", "[ISI]"],
+      ["TC-08", "Dashboard Mode Hardware & Export", "Toggle mode hardware + uji form + export", "-", "Grafik, tabel, indikator, dan CSV/JSON berjalan normal", "[ISI]"],
       ["TC-09", "AI Assistant (Gemini/Ollama)", "Tanya kondisi aktual di dashboard", "-", "Jawaban sesuai angka sensor & prediksi ML aktual", "[ISI]"],
     ],
     [700, 1700, 2200, 1400, 2400, 960],
@@ -305,7 +305,7 @@ children.push(
       ["IoT Communication", "MQTT HiveMQ (QoS 0 pada hidroponik/sensor/data, QoS 1 pada hidroponik/control/cmd)"],
       ["AI Inference", "Python scikit-learn (hydroponics_model.pkl dimuat sekali via joblib.load di predict_service.py)"],
       ["Output Fisik", "Relay 8-Channel (Sirkulasi AC, AB Mix A, AB Mix B, pH-, pH+, Refill Air) & 3 Pilot Lamp"],
-      ["Dashboard & LLM", "Streamlit (indikator, grafik, tabel, form session_state, Mode Simulasi, export, AI Assistant)"],
+      ["Dashboard & LLM", "Streamlit (indikator, grafik, tabel, form session_state, Mode Hardware, export, AI Assistant)"],
     ],
     [3000, 6360],
   ),
