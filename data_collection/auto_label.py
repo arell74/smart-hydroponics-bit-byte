@@ -1,11 +1,14 @@
 """
 auto_label.py
-Menambahkan kolom label 4 kelas operasional budidaya Selada (Lettuce) ke
-dataset mentah hasil data_logger.py:
-  1. Optimal          (pH 5.5-6.2, PPM 560-840, jarak air < 190 cm)
-  2. Perlu_Nutrisi    (PPM < 560)
-  3. Perlu_Koreksi_pH (pH < 5.5 atau pH > 6.2)
-  4. Air_Kurang       (jarak air >= 190 cm)
+Menambahkan kolom label 4 kelas operasional tandon budidaya Kangkung (Ipomoea aquatica)
+ke dataset mentah hasil data_logger.py:
+  1. Optimal            (jarak air < 20 cm, suhu air 20.0 - 30.0 °C)
+  2. Waspada_Air        (20 cm <= jarak air < 25 cm, suhu air normal)
+  3. Suhu_Air_Abnormal  (suhu air < 20.0 °C atau > 30.0 °C, air cukup)
+  4. Air_Kurang         (jarak air >= 25 cm -> tandon perlu diisi Pompa Aquarium)
+
+Catatan: Sesuaikan konstanta JARAK_AIR_WASPADA dan JARAK_AIR_KURANG dengan
+tinggi fisik tandon Anda.
 
 Label di sini dipakai sebagai TARGET untuk melatih model ML, bukan sebagai
 logika kontrol runtime. Saat runtime, seluruh keputusan aktuator & pilot lamp
@@ -19,32 +22,31 @@ import argparse
 
 import pandas as pd
 
-JARAK_AIR_KURANG = 190.0
-PH_MIN_IDEAL = 5.5
-PH_MAX_IDEAL = 6.2
-PPM_MIN_IDEAL = 560.0
+JARAK_AIR_WASPADA = 20.0
+JARAK_AIR_KURANG = 25.0
+SUHU_AIR_MIN = 20.0
+SUHU_AIR_MAX = 30.0
 
-KELAS_TARGET = ["Optimal", "Perlu_Nutrisi", "Perlu_Koreksi_pH", "Air_Kurang"]
+KELAS_TARGET = ["Optimal", "Waspada_Air", "Suhu_Air_Abnormal", "Air_Kurang"]
 
 
 def label_baris(row):
-    """Menentukan label prioritas keselamatan operasional (4 kelas)."""
+    """Menentukan label prioritas keselamatan operasional tandon (4 kelas)."""
     jarak = row.get("jarak")
-    ph = row.get("ph")
-    ppm = row.get("ppm")
+    suhu_air = row.get("suhu_air")
 
-    if pd.isna(jarak) or pd.isna(ph) or pd.isna(ppm):
+    if pd.isna(jarak) or pd.isna(suhu_air):
         return None
 
-    # Prioritas 1: Pastikan air tandon cukup sebelum koreksi larutan lain
+    # Prioritas 1: Pastikan air tandon cukup (jika kurang, isi dengan Pompa Aquarium)
     if float(jarak) >= JARAK_AIR_KURANG:
         return "Air_Kurang"
-    # Prioritas 2: Koreksi pH di luar rentang ideal selada (5.5 - 6.2)
-    if float(ph) < PH_MIN_IDEAL or float(ph) > PH_MAX_IDEAL:
-        return "Perlu_Koreksi_pH"
-    # Prioritas 3: Penambahan nutrisi AB Mix jika PPM < 560
-    if float(ppm) < PPM_MIN_IDEAL:
-        return "Perlu_Nutrisi"
+    # Prioritas 2: Suhu air di luar rentang ideal kangkung (20.0 - 30.0 °C)
+    if float(suhu_air) < SUHU_AIR_MIN or float(suhu_air) > SUHU_AIR_MAX:
+        return "Suhu_Air_Abnormal"
+    # Prioritas 3: Level air mulai menyusut (siaga refill)
+    if float(jarak) >= JARAK_AIR_WASPADA:
+        return "Waspada_Air"
     return "Optimal"
 
 
@@ -55,6 +57,8 @@ def main():
     args = ap.parse_args()
 
     df = pd.read_csv(args.inp)
+    if "suhu_air" not in df.columns and "suhu" in df.columns:
+        df["suhu_air"] = df["suhu"]
     df["label"] = df.apply(label_baris, axis=1)
     df = df.dropna(subset=["label"])
     df.to_csv(args.out, index=False)

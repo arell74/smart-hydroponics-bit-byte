@@ -2,7 +2,8 @@
 train_model.py
 Membandingkan 4 kandidat model klasifikasi scikit-learn (Random Forest,
 Decision Tree, KNN, Logistic Regression) pada dataset berlabel 4 kelas
-(Optimal, Perlu_Nutrisi, Perlu_Koreksi_pH, Air_Kurang), memilih model
+(Optimal, Waspada_Air, Suhu_Air_Abnormal, Air_Kurang) dengan fitur sensor
+suhu air (`suhu_air`) dan jarak ultrasonik tandon (`jarak`), memilih model
 terbaik berdasarkan F1-Score, lalu menyimpannya dengan joblib ke
 `hydroponics_model.pkl` serta menghasilkan evaluasi + Confusion Matrix.
 
@@ -32,19 +33,14 @@ from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 from sklearn.tree import DecisionTreeClassifier
 
-FITUR_UTAMA = ["jarak", "ph", "ppm"]
-FITUR_OPSIONAL = ["suhu", "hum"]
+FITUR_UTAMA = ["suhu_air", "jarak"]
 
 
 def pilih_fitur(df):
-    """Memakai 5 fitur jika DHT11 tersedia, atau 3 fitur utama jika suhu/hum kosong."""
-    fitur = []
-    for col in FITUR_OPSIONAL + FITUR_UTAMA:
-        if col in df.columns and df[col].notna().sum() >= max(10, int(0.8 * len(df))):
-            fitur.append(col)
-    for col in FITUR_UTAMA:
-        if col not in fitur:
-            fitur.append(col)
+    """Memilih fitur sensor utama (suhu_air dan jarak ultrasonik)."""
+    fitur = [col for col in FITUR_UTAMA if col in df.columns]
+    if not fitur:
+        raise ValueError(f"Kolom fitur {FITUR_UTAMA} tidak ditemukan di dataset.")
     return fitur
 
 
@@ -65,6 +61,8 @@ def main():
     args = ap.parse_args()
 
     raw_df = pd.read_csv(args.data)
+    if "suhu_air" not in raw_df.columns and "suhu" in raw_df.columns:
+        raw_df["suhu_air"] = raw_df["suhu"]
     fitur = pilih_fitur(raw_df)
     df = raw_df.dropna(subset=fitur + ["label"])
     print(f"Fitur yang dipakai ({len(fitur)}): {fitur}")

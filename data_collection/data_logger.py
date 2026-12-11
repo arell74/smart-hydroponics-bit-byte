@@ -1,12 +1,12 @@
 """
 data_logger.py
-Mencatat telemetry sensor (suhu, kelembapan, jarak air, pH, TDS) dari
-broker MQTT (topik `hidroponik/sensor/data`, QoS 0) ke file CSV untuk
-dipakai sebagai dataset training ML.
+Mencatat telemetry sensor (suhu_air, jarak air ultrasonik) dari broker MQTT
+(topik `hidroponik/sensor/data`, QoS 0) ke file CSV untuk dipakai sebagai
+dataset training ML.
 
 PENTING: jalankan skrip ini SAMBIL mengubah-ubah kondisi fisik tandon
-(level air, pH larutan, konsentrasi nutrisi PPM) supaya dataset mencakup
-keempat kelas (Optimal, Perlu_Nutrisi, Perlu_Koreksi_pH, Air_Kurang).
+(level air tandon & suhu air) supaya dataset mencakup keempat kelas
+(Optimal, Waspada_Air, Suhu_Air_Abnormal, Air_Kurang).
 
 Pemakaian:
     pip install paho-mqtt
@@ -20,7 +20,7 @@ from datetime import datetime
 
 import paho.mqtt.client as mqtt
 
-FIELDS = ["timestamp", "suhu", "hum", "jarak", "ph", "ppm"]
+FIELDS = ["timestamp", "suhu_air", "jarak"]
 
 
 def main():
@@ -48,16 +48,15 @@ def main():
             d = json.loads(msg.payload.decode())
         except Exception:
             return
-        if d.get("jarak") is None or d.get("ph") is None or d.get("ppm") is None:
-            return  # lewati baris dengan sensor utama error
+        suhu_air = d.get("suhu_air") if d.get("suhu_air") is not None else d.get("suhu")
+        jarak = d.get("jarak")
+        if jarak is None or suhu_air is None:
+            return  # lewati baris dengan sensor utama error/null
 
         row = {
             "timestamp": datetime.now().isoformat(timespec="seconds"),
-            "suhu": d.get("suhu"),
-            "hum": d.get("hum"),
-            "jarak": d.get("jarak"),
-            "ph": d.get("ph"),
-            "ppm": d.get("ppm"),
+            "suhu_air": suhu_air,
+            "jarak": jarak,
         }
         writer.writerow(row)
         f.flush()

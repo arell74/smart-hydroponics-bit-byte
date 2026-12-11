@@ -2,12 +2,15 @@
 predict_service.py
 Jembatan IoT + AI: berlangganan telemetry sensor dari ESP32 lewat MQTT
 (`hidroponik/sensor/data`, QoS 0), memuat `hydroponics_model.pkl` satu kali
-saat inisialisasi, memprediksi 4 kelas operasional (Optimal, Perlu_Nutrisi,
-Perlu_Koreksi_pH, Air_Kurang), lalu mengirim balik perintah aktuator &
-pilot lamp ke topik `hidroponik/control/cmd` dengan QoS 1.
+saat inisialisasi, memprediksi 4 kelas operasional tandon (Optimal, Waspada_Air,
+Suhu_Air_Abnormal, Air_Kurang), lalu mengirim balik perintah aktuator
+(1 Pompa Aquarium untuk refill air tandon, 2 Pompa Peristaltik untuk AB Mix A & B)
+& pilot lamp ke topik `hidroponik/control/cmd` dengan QoS 1.
 
 Konfigurasi mendukung environment variables (.env) maupun argumen CLI:
-  MQTT_HOST, MQTT_PORT, MQTT_SENSOR_TOPIC, MQTT_CONTROL_TOPIC, MODEL_PATH
+  MQTT_HOST, MQTT_PORT, MQTT_SENSOR_TOPIC, MQTT_CONTROL_TOPIC, MODEL_PATH,
+  REFILL_COOLDOWN_SEC, DOSE_COOLDOWN_SEC, MAX_DOSES_PER_HOUR,
+  AUTO_DOSING_SETELAH_REFILL
 
 Pemakaian:
     pip install -r ../requirements.txt
@@ -28,11 +31,11 @@ try:
 except ImportError:
     pass
 
-DEFAULT_FITUR = ["suhu", "hum", "jarak", "ph", "ppm"]
+DEFAULT_FITUR = ["suhu_air", "jarak"]
 DOSE_COOLDOWN_SEC = int(os.getenv("DOSE_COOLDOWN_SEC", "300"))
-REFILL_COOLDOWN_SEC = int(os.getenv("REFILL_COOLDOWN_SEC", "120"))
-MAX_DOSES_PER_HOUR = int(os.getenv("MAX_DOSES_PER_HOUR", "6"))
-PH_TARGET_TENGAH = 5.85
+REFILL_COOLDOWN_SEC = int(os.getenv("REFILL_COOLDOWN_SEC", "60"))
+MAX_DOSES_PER_HOUR = int(os.getenv("MAX_DOSES_PER_HOUR", "12"))
+AUTO_DOSING_SETELAH_REFILL = os.getenv("AUTO_DOSING_SETELAH_REFILL", "true").lower() in ("1", "true", "yes")
 
 
 class ActionGuard:
@@ -41,13 +44,14 @@ class ActionGuard:
     def __init__(self, cooldown_sec, max_per_hour):
         self.cooldown_sec = cooldown_sec
         self.max_per_hour = max_per_hour
-        self.last_ts = 0.0
+        self.last_ts = None
         self.riwayat = []
 
     def boleh_picu(self, now):
-        sisa = self.cooldown_sec - (now - self.last_ts)
-        if sisa > 0:
-            return False, f"cooldown {sisa:.0f} detik lagi"
+        if self.last_ts is not None:
+            sisa = self.cooldown_sec - (now - self.last_ts)
+            if sisa > 0:
+                return False, f"cooldown {sisa:.0f} detik lagi"
         self.riwayat = [t for t in self.riwayat if now - t < 3600]
         if len(self.riwayat) >= self.max_per_hour:
             return False, "batas maksimum pulsa per jam tercapai"
@@ -69,58 +73,53 @@ def ekstrak_model_dan_fitur(loaded):
     return model, fitur
 
 
-def tentukan_perintah_ml(label, data, guards, now):
-    """Memetakan label hasil prediksi model ML menjadi payload perintah aktuator & pilot lamp."""
+def tentukan_perintah_ml(label, guards, now, state):
+    """Memetakan label hasil prediksi model ML menjadi perintah 3 pompa & pilot lamp."""
     cmd = {
-        "sirkulasi": "ON",
-        "ab_a": "OFF",
-        "ab_b": "OFF",
-        "ph_down": "OFF",
-        "ph_up": "OFF",
-        "refill": "OFF",
+        "pompa_aquarium": "OFF",
+        "peristaltik_1": "OFF",
+        "peristaltik_2": "OFF",
         "pilot_hijau": "OFF",
         "pilot_kuning": "OFF",
         "pilot_merah": "OFF",
     }
     dosing_triggered = False
-    alasan = "kondisi optimal -- tidak ada dosing"
+    alasan = "kondisi tandon optimal -- semua pompa standby"
 
     if label == "Optimal":
         cmd["pilot_hijau"] = "ON"
-
-    elif label == "Perlu_Nutrisi":
-        cmd["pilot_kuning"] = "ON"
-        boleh, alasan = guards["nutrisi"].boleh_picu(now)
-        if boleh:
-            cmd["ab_a"] = "PULSE"
-            cmd["ab_b"] = "PULSE"
-            guards["nutrisi"].catat(now)
-            dosing_triggered = True
-            alasan = "pulsa AB Mix A & B dipicu"
-
-    elif label == "Perlu_Koreksi_pH":
-        cmd["pilot_kuning"] = "ON"
-        boleh, alasan = guards["ph"].boleh_picu(now)
-        if boleh:
-            ph_val = data.get("ph")
-            if ph_val is not None and float(ph_val) < PH_TARGET_TENGAH:
-                cmd["ph_up"] = "PULSE"
-                alasan = "pulsa pH+ dipicu"
+        # Jika baru selesai refill air tandon dan opsi aktif, picu 1 pulsa nutrisi AB Mix A & B
+        if state.get("perlu_dosing_pasca_refill") and AUTO_DOSING_SETELAH_REFILL:
+            boleh_nut, alasan_nut = guards["nutrisi"].boleh_picu(now)
+            if boleh_nut:
+                cmd["peristaltik_1"] = "PULSE"
+                cmd["peristaltik_2"] = "PULSE"
+                guards["nutrisi"].catat(now)
+                state["perlu_dosing_pasca_refill"] = False
+                dosing_triggered = True
+                alasan = "air kembali optimal -- pulsa Peristaltik 1 & 2 (AB Mix A/B) pasca-refill"
             else:
-                cmd["ph_down"] = "PULSE"
-                alasan = "pulsa pH- dipicu"
-            guards["ph"].catat(now)
-            dosing_triggered = True
+                alasan = f"optimal pasca-refill (nutrisi menunggu {alasan_nut})"
+
+    elif label == "Waspada_Air":
+        cmd["pilot_kuning"] = "ON"
+        alasan = "air tandon mulai menyusut -- siaga pengisian"
+
+    elif label == "Suhu_Air_Abnormal":
+        cmd["pilot_kuning"] = "ON"
+        alasan = "suhu air di luar rentang ideal kangkung (20-30°C) -- dosing nutrisi ditahan"
 
     elif label == "Air_Kurang":
         cmd["pilot_merah"] = "ON"
-        cmd["sirkulasi"] = "OFF"
-        boleh, alasan = guards["refill"].boleh_picu(now)
+        boleh, alasan_refill = guards["refill"].boleh_picu(now)
         if boleh:
-            cmd["refill"] = "PULSE"
+            cmd["pompa_aquarium"] = "PULSE"
             guards["refill"].catat(now)
+            state["perlu_dosing_pasca_refill"] = True
             dosing_triggered = True
-            alasan = "pulsa refill air baku dipicu"
+            alasan = "air tandon kurang -- pulsa Pompa Aquarium (refill air) dipicu"
+        else:
+            alasan = f"air kurang (pompa aquarium {alasan_refill})"
     else:
         cmd["pilot_kuning"] = "ON"
         alasan = f"label tidak dikenal ({label})"
@@ -144,10 +143,9 @@ def main():
 
     guards = {
         "nutrisi": ActionGuard(DOSE_COOLDOWN_SEC, MAX_DOSES_PER_HOUR),
-        "ph": ActionGuard(DOSE_COOLDOWN_SEC, MAX_DOSES_PER_HOUR),
         "refill": ActionGuard(REFILL_COOLDOWN_SEC, MAX_DOSES_PER_HOUR),
     }
-    state = {"mode": "AUTO"}
+    state = {"mode": "AUTO", "perlu_dosing_pasca_refill": False}
 
     def on_connect(c, u, flags, rc, props=None):
         print(
@@ -169,6 +167,10 @@ def main():
                 state["mode"] = d["mode"]
                 print(f"[predict_service] Mode sistem diubah ke: {state['mode']}")
             return
+
+        # Dukung payload `suhu_air` maupun fallback `suhu`
+        if "suhu_air" not in d and "suhu" in d:
+            d["suhu_air"] = d["suhu"]
 
         baris = {f: d.get(f) for f in fitur}
         if any(v is None for v in baris.values()):
@@ -194,14 +196,14 @@ def main():
                 "confidence": round(proba, 3),
                 "probs": probs,
                 "dosing_triggered": False,
-                "dosing_alasan": "Mode MANUAL aktif -- aktuator dikendalikan operator",
+                "dosing_alasan": "Mode MANUAL aktif -- pompa dikendalikan operator",
             }
             c.publish(args.control_topic, json.dumps(payload), qos=1)
             print(f"[predict][MANUAL] {baris} -> {label} ({proba:.2f}) | aktuator di-skip")
             return
 
         now = time.time()
-        cmd, dosing_triggered, alasan = tentukan_perintah_ml(label, d, guards, now)
+        cmd, dosing_triggered, alasan = tentukan_perintah_ml(label, guards, now, state)
 
         payload = {
             "mode": "AUTO",
