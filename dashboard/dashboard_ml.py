@@ -39,41 +39,35 @@ except ImportError:
     joblib = None
 
 st.set_page_config(
-    page_title="Smart Hydroponics ML · Selada",
+    page_title="Smart Hydroponics ML · Kangkung",
     page_icon="🌱",
     layout="wide",
     initial_sidebar_state="expanded",
 )
 
 FITUR = [
-    dict(k="suhu", n="Suhu Udara", u="°C", d=1),
-    dict(k="hum", n="Kelembapan", u="%", d=0),
-    dict(k="jarak", n="Jarak Air", u="cm", d=0),
-    dict(k="ph", n="pH Larutan", u="", d=2),
-    dict(k="ppm", n="Nutrisi (PPM)", u="ppm", d=0),
+    dict(k="suhu_air", n="Suhu Air", u="°C", d=1),
+    dict(k="jarak", n="Jarak Air Tandon", u="cm", d=0),
 ]
 FITUR_KEYS = [f["k"] for f in FITUR]
 
 AKTUATOR = [
-    dict(k="sirkulasi", n="Sirkulasi AC"),
-    dict(k="ab_a", n="AB Mix A"),
-    dict(k="ab_b", n="AB Mix B"),
-    dict(k="ph_down", n="Pompa pH-"),
-    dict(k="ph_up", n="Pompa pH+"),
-    dict(k="refill", n="Refill Air"),
+    dict(k="pompa_aquarium", n="Pompa Aquarium (Refill)"),
+    dict(k="peristaltik_1", n="Peristaltik 1 (AB Mix A)"),
+    dict(k="peristaltik_2", n="Peristaltik 2 (AB Mix B)"),
 ]
 
 PILOT_LAMPS = [
     dict(k="pilot_hijau", n="Hijau (Optimal)", emoji="🟢"),
-    dict(k="pilot_kuning", n="Kuning (Koreksi)", emoji="🟡"),
-    dict(k="pilot_merah", n="Merah (Kritis)", emoji="🔴"),
+    dict(k="pilot_kuning", n="Kuning (Waspada/Suhu)", emoji="🟡"),
+    dict(k="pilot_merah", n="Merah (Air Kurang)", emoji="🔴"),
 ]
 
-KELAS_OP = ["Optimal", "Perlu_Nutrisi", "Perlu_Koreksi_pH", "Air_Kurang"]
+KELAS_OP = ["Optimal", "Waspada_Air", "Suhu_Air_Abnormal", "Air_Kurang"]
 WARNA_LABEL = {
     "Optimal": "green",
-    "Perlu_Nutrisi": "orange",
-    "Perlu_Koreksi_pH": "orange",
+    "Waspada_Air": "orange",
+    "Suhu_Air_Abnormal": "orange",
     "Air_Kurang": "red",
     "Normal": "green",
     "Waspada": "orange",
@@ -81,8 +75,8 @@ WARNA_LABEL = {
 }
 HEX_LABEL = {
     "Optimal": "#12944E",
-    "Perlu_Nutrisi": "#D97706",
-    "Perlu_Koreksi_pH": "#EA580C",
+    "Waspada_Air": "#D97706",
+    "Suhu_Air_Abnormal": "#EA580C",
     "Air_Kurang": "#DC2626",
     "Normal": "#12944E",
     "Waspada": "#EA580C",
@@ -90,20 +84,20 @@ HEX_LABEL = {
 }
 BG_LABEL = {
     "Optimal": "#DCFCE7",
-    "Perlu_Nutrisi": "#FEF3C7",
-    "Perlu_Koreksi_pH": "#FFEDD5",
+    "Waspada_Air": "#FEF3C7",
+    "Suhu_Air_Abnormal": "#FFEDD5",
     "Air_Kurang": "#FEE2E2",
     "Normal": "#DCFCE7",
     "Waspada": "#FFEDD5",
     "Kritis": "#FEE2E2",
 }
 
-PH_MIN_IDEAL = 5.5
-PH_MAX_IDEAL = 6.2
-PH_TARGET_TENGAH = 5.85
-PPM_BATAS_DOSING = 560
-JARAK_AIR_KURANG = 190
-MAX_DOSES_PER_HOUR = 6
+SUHU_AIR_MIN = 20.0
+SUHU_AIR_MAX = 30.0
+TINGGI_TANDON_DEFAULT = 40.0
+JARAK_AIR_WASPADA = 20.0
+JARAK_AIR_KURANG = 25.0
+MAX_DOSES_PER_HOUR = 12
 
 BASE_DIR = Path(__file__).resolve().parent
 ROOT_DIR = BASE_DIR.parent
@@ -158,15 +152,15 @@ def init_session_state():
         "catatan_sesi": "",
         "trend_metric": "Semua (Normalisasi)",
         "trend_minutes": 15,
+        "tinggi_tandon_cm": TINGGI_TANDON_DEFAULT,
+        "batas_waspada_cm": JARAK_AIR_WASPADA,
+        "batas_kurang_cm": JARAK_AIR_KURANG,
         "active_menu": "monitoring",
         "control_mode": "AUTO",
         "manual_actuators": {
-            "sirkulasi": 1,
-            "ab_a": 0,
-            "ab_b": 0,
-            "ph_down": 0,
-            "ph_up": 0,
-            "refill": 0,
+            "pompa_aquarium": 0,
+            "peristaltik_1": 0,
+            "peristaltik_2": 0,
             "pilot_hijau": 0,
             "pilot_kuning": 1,
             "pilot_merah": 0,
@@ -512,25 +506,31 @@ def inject_custom_css():
     """)
 
 
+def hitung_persen_air(jarak, tinggi_tandon):
+    """Mengubah jarak ultrasonik (cm) menjadi estimasi persen isi air tandon."""
+    if jarak is None or pd.isna(jarak) or tinggi_tandon <= 0:
+        return 0
+    tinggi_air = max(0.0, float(tinggi_tandon) - float(jarak))
+    return max(0, min(100, int(round((tinggi_air / float(tinggi_tandon)) * 100))))
+
+
 def status_parameter(key, val):
-    """Mengembalikan status per parameter sesuai target budidaya selada."""
+    """Mengembalikan status per parameter sesuai target budidaya kangkung."""
     if val is None or pd.isna(val):
         return "-"
-    if key == "suhu":
-        return "Kritis" if val > 36 else ("Waspada" if val > 32 else "Optimal")
-    if key == "hum":
-        return "Kritis" if val > 78 else ("Waspada" if val > 68 else "Optimal")
-    if key == "jarak":
-        return "Air_Kurang" if val >= JARAK_AIR_KURANG else ("Waspada" if val > 175 else "Optimal")
-    if key == "ph":
-        if val < PH_MIN_IDEAL or val > PH_MAX_IDEAL:
-            return "Perlu_Koreksi_pH"
-        return "Optimal"
-    if key == "ppm":
-        if val < PPM_BATAS_DOSING:
-            return "Perlu_Nutrisi"
-        if val > 840:
+    batas_waspada = st.session_state.get("batas_waspada_cm", JARAK_AIR_WASPADA)
+    batas_kurang = st.session_state.get("batas_kurang_cm", JARAK_AIR_KURANG)
+    if key == "suhu_air":
+        if val < SUHU_AIR_MIN or val > SUHU_AIR_MAX:
+            return "Suhu_Air_Abnormal"
+        if val > 28.5 or val < 21.0:
             return "Waspada"
+        return "Optimal"
+    if key == "jarak":
+        if val >= batas_kurang:
+            return "Air_Kurang"
+        if val >= batas_waspada:
+            return "Waspada_Air"
         return "Optimal"
     return "Optimal"
 
@@ -539,63 +539,46 @@ def deskripsi_sensor(key, status_p):
     """Pesan ringkas yang mudah dipahami pengguna untuk setiap kartu sensor."""
     if status_p == "Optimal":
         return {
-            "suhu": "Ideal untuk pertumbuhan selada daun.",
-            "hum": "Kelembapan ruang tanam stabil.",
-            "ph": "Dalam rentang ideal 5.5–6.2 untuk serapan hara.",
+            "suhu_air": "Suhu air ideal (20–30°C) untuk oksigen terlarut & akar kangkung.",
+            "jarak": "Volume air tandon cukup dan aman untuk sirkulasi.",
         }.get(key, "Kondisi parameter optimal.")
-    if status_p in ("Waspada", "Perlu_Koreksi_pH"):
+    if status_p in ("Waspada", "Waspada_Air"):
         return {
-            "suhu": "Mulai hangat, jaga sirkulasi udara.",
-            "hum": "Kelembapan meningkat, pantau aerasi.",
-            "ph": "Di luar target 5.5–6.2; siapkan koreksi pH-/pH+.",
+            "suhu_air": "Suhu air mendekati batas toleransi, pantau berkala.",
+            "jarak": "Permukaan air mulai turun; siapkan pengisian Pompa Aquarium.",
         }.get(key, "Perlu pemantauan berkala.")
     return {
-        "suhu": "Suhu terlalu tinggi untuk selada.",
-        "hum": "Terlalu lembap, risiko stres tanaman.",
-        "ph": "pH jauh dari target 5.5–6.2.",
+        "suhu_air": "Suhu air di luar rentang ideal 20–30°C; tahan dosing nutrisi.",
+        "jarak": "Air tandon kurang! Pompa Aquarium aktif mengisi tandon.",
     }.get(key, "Kondisi butuh koreksi segera.")
 
 
-def tentukan_aksi_ml(label, data):
-    """Memetakan label hasil prediksi ML menjadi status pilot lamp & pompa (sama dengan predict_service.py)."""
+def tentukan_aksi_ml(label, data=None):
+    """Memetakan label hasil prediksi ML menjadi status pilot lamp & 3 pompa (sama dengan predict_service.py)."""
     status = {
-        "sirkulasi": 1,
-        "ab_a": 0,
-        "ab_b": 0,
-        "ph_down": 0,
-        "ph_up": 0,
-        "refill": 0,
+        "pompa_aquarium": 0,
+        "peristaltik_1": 0,
+        "peristaltik_2": 0,
         "pilot_hijau": 0,
         "pilot_kuning": 0,
         "pilot_merah": 0,
     }
     dosing_triggered = False
-    alasan = "kondisi optimal -- tidak ada dosing"
+    alasan = "kondisi tandon optimal -- semua pompa standby"
 
     if label == "Optimal":
         status["pilot_hijau"] = 1
-    elif label == "Perlu_Nutrisi":
+    elif label == "Waspada_Air":
         status["pilot_kuning"] = 1
-        status["ab_a"] = 1
-        status["ab_b"] = 1
-        dosing_triggered = True
-        alasan = "pulsa AB Mix A & B dipicu"
-    elif label == "Perlu_Koreksi_pH":
+        alasan = "air tandon mulai menyusut -- siaga pengisian"
+    elif label == "Suhu_Air_Abnormal":
         status["pilot_kuning"] = 1
-        ph_val = data.get("ph")
-        if ph_val is not None and float(ph_val) < PH_TARGET_TENGAH:
-            status["ph_up"] = 1
-            alasan = "pulsa pH+ dipicu"
-        else:
-            status["ph_down"] = 1
-            alasan = "pulsa pH- dipicu"
-        dosing_triggered = True
+        alasan = "suhu air di luar rentang 20–30°C -- dosing ditahan"
     elif label == "Air_Kurang":
         status["pilot_merah"] = 1
-        status["sirkulasi"] = 0
-        status["refill"] = 1
+        status["pompa_aquarium"] = 1
         dosing_triggered = True
-        alasan = "pulsa refill air baku dipicu"
+        alasan = "pulsa Pompa Aquarium (refill air tandon) dipicu"
     else:
         status["pilot_kuning"] = 1
         alasan = f"status {label}"
@@ -660,14 +643,15 @@ def predict_with_bundle(sensor_data, bundle, source_name):
         }
 
     jarak = sensor_data.get("jarak")
-    ph = sensor_data.get("ph")
-    ppm = sensor_data.get("ppm")
-    if jarak is not None and float(jarak) >= JARAK_AIR_KURANG:
+    suhu_air = sensor_data.get("suhu_air") if sensor_data.get("suhu_air") is not None else sensor_data.get("suhu")
+    batas_waspada = st.session_state.get("batas_waspada_cm", JARAK_AIR_WASPADA)
+    batas_kurang = st.session_state.get("batas_kurang_cm", JARAK_AIR_KURANG)
+    if jarak is not None and float(jarak) >= batas_kurang:
         label = "Air_Kurang"
-    elif ph is not None and (float(ph) < PH_MIN_IDEAL or float(ph) > PH_MAX_IDEAL):
-        label = "Perlu_Koreksi_pH"
-    elif ppm is not None and float(ppm) < PPM_BATAS_DOSING:
-        label = "Perlu_Nutrisi"
+    elif suhu_air is not None and (float(suhu_air) < SUHU_AIR_MIN or float(suhu_air) > SUHU_AIR_MAX):
+        label = "Suhu_Air_Abnormal"
+    elif jarak is not None and float(jarak) >= batas_waspada:
+        label = "Waspada_Air"
     else:
         label = "Optimal"
     return {
@@ -703,6 +687,8 @@ def mulai_mqtt(host, port, sensor_topic, control_topic):
         try:
             if msg.topic == sensor_topic:
                 d = json.loads(payload)
+                if "suhu_air" not in d and "suhu" in d:
+                    d["suhu_air"] = d["suhu"]
                 with S.lock:
                     S.last = d
                     S.last_ts = time.time()
@@ -741,33 +727,34 @@ def mulai_mqtt(host, port, sensor_topic, control_topic):
 
 
 def data_simulasi(bundle, source_name):
-    """Menghasilkan data sensor simulasi 4 kelas operasional lalu memprediksinya dengan ML/fallback."""
+    """Menghasilkan data sensor simulasi 4 kelas operasional (suhu_air + jarak) lalu memprediksinya."""
     skenario = random.choice(KELAS_OP)
     base = {
-        "Optimal": dict(suhu=27.0, hum=58.0, jarak=145.0, ph=5.9, ppm=700.0),
-        "Perlu_Nutrisi": dict(suhu=28.0, hum=60.0, jarak=150.0, ph=5.8, ppm=460.0),
-        "Perlu_Koreksi_pH": dict(
-            suhu=28.5, hum=62.0, jarak=150.0, ph=random.choice([4.9, 6.9]), ppm=690.0
-        ),
-        "Air_Kurang": dict(suhu=29.0, hum=60.0, jarak=215.0, ph=5.9, ppm=680.0),
+        "Optimal": dict(suhu_air=25.5, jarak=12.0),
+        "Waspada_Air": dict(suhu_air=26.0, jarak=22.0),
+        "Suhu_Air_Abnormal": dict(suhu_air=random.choice([17.5, 32.0]), jarak=14.0),
+        "Air_Kurang": dict(suhu_air=26.5, jarak=30.0),
     }[skenario]
     d = {
-        "suhu": round(base["suhu"] + random.uniform(-0.8, 0.8), 1),
-        "hum": round(base["hum"] + random.uniform(-2.0, 2.0), 0),
-        "jarak": round(base["jarak"] + random.uniform(-3.0, 3.0), 0),
-        "ph": round(base["ph"] + random.uniform(-0.1, 0.1), 2),
-        "ppm": round(base["ppm"] + random.uniform(-15.0, 15.0), 0),
+        "suhu_air": round(base["suhu_air"] + random.uniform(-0.8, 0.8), 1),
+        "jarak": round(max(4.0, base["jarak"] + random.uniform(-1.5, 1.5)), 0),
     }
 
     pred_res = predict_with_bundle(d, bundle, source_name or "Simulasi")
     label = pred_res["label"]
 
     aksi, dosing_triggered, dosing_alasan = tentukan_aksi_ml(label, d)
-    if dosing_triggered and random.random() >= 0.45:
-        for k in ["ab_a", "ab_b", "ph_down", "ph_up", "refill"]:
+    if label == "Optimal" and random.random() < 0.25:
+        # Simulasikan pulsa AB Mix pasca-refill menggunakan 2 pompa peristaltik
+        aksi["peristaltik_1"] = 1
+        aksi["peristaltik_2"] = 1
+        dosing_triggered = True
+        dosing_alasan = "pulsa Peristaltik 1 & 2 (AB Mix A/B) pasca-refill (simulasi)"
+    elif dosing_triggered and random.random() >= 0.65:
+        for k in ["pompa_aquarium", "peristaltik_1", "peristaltik_2"]:
             aksi[k] = 0
         dosing_triggered = False
-        dosing_alasan = "cooldown (simulasi)"
+        dosing_alasan = "cooldown pompa (simulasi)"
     d.update(aksi)
 
     pred = {
@@ -816,9 +803,14 @@ def render_hero_banner(simulasi, mqtt_ok, d, pred, dev_id):
     badge_color = HEX_LABEL.get(pred_label, "#475569")
     badge_bg = BG_LABEL.get(pred_label, "#E2E8F0")
 
-    suhu_txt = f"{d['suhu']:.1f}°C" if d and d.get("suhu") is not None else "-"
-    ph_txt = f"{d['ph']:.2f}" if d and d.get("ph") is not None else "-"
-    ppm_txt = f"{d['ppm']:.0f} ppm" if d and d.get("ppm") is not None else "-"
+    suhu_val = d.get("suhu_air") if d and d.get("suhu_air") is not None else (d.get("suhu") if d else None)
+    jarak_val = d.get("jarak") if d else None
+    tinggi_tandon = st.session_state.get("tinggi_tandon_cm", TINGGI_TANDON_DEFAULT)
+    level_pct = hitung_persen_air(jarak_val, tinggi_tandon) if jarak_val is not None else None
+
+    suhu_txt = f"{suhu_val:.1f}°C" if suhu_val is not None else "-"
+    jarak_txt = f"{jarak_val:.0f} cm" if jarak_val is not None else "-"
+    level_txt = f"{level_pct}%" if level_pct is not None else "-"
 
     mode_ctrl = st.session_state.get("control_mode", "AUTO")
     mode_badge = "🤖 Mode AUTO (ML)" if mode_ctrl == "AUTO" else "🛠️ Mode MANUAL (Operator)"
@@ -829,8 +821,8 @@ def render_hero_banner(simulasi, mqtt_ok, d, pred, dev_id):
     <div class="hero-shell" style="{bg_style}">
         <div class="hero-top-row">
             <div class="hero-greeting">
-                <h2>Smart Hydroponics ML · Selada 🌱</h2>
-                <p>Pemantauan sensor real-time, prediksi AI/ML, dan dosing nutrisi otomatis · Tim Bit&Byte</p>
+                <h2>Smart Hydroponics ML · Kangkung 🌱</h2>
+                <p>Pemantauan suhu air & level tandon real-time, prediksi AI/ML, dan kontrol pompa otomatis · Tim Bit&Byte</p>
                 <div style="display:flex; gap:8px; flex-wrap:wrap; margin-top:10px;">
                     <span class="status-pill" style="margin-top:0;">
                         <span class="dot" style="background:{dot_color};"></span>
@@ -848,9 +840,9 @@ def render_hero_banner(simulasi, mqtt_ok, d, pred, dev_id):
                         {html.escape(pred_label)} · {pred_conf}
                     </span>
                 </div>
-                <div class="floating-row"><span>Suhu udara</span><strong>{suhu_txt}</strong></div>
-                <div class="floating-row"><span>pH larutan</span><strong>{ph_txt}</strong></div>
-                <div class="floating-row"><span>Nutrisi (PPM)</span><strong>{ppm_txt}</strong></div>
+                <div class="floating-row"><span>Suhu air (DS18B20)</span><strong>{suhu_txt}</strong></div>
+                <div class="floating-row"><span>Jarak air (Ultrasonik)</span><strong>{jarak_txt}</strong></div>
+                <div class="floating-row"><span>Isi air tandon</span><strong>{level_txt}</strong></div>
             </div>
         </div>
     </div>
@@ -858,16 +850,15 @@ def render_hero_banner(simulasi, mqtt_ok, d, pred, dev_id):
 
 
 def render_kpi_grid(d, pred, dosing_count):
-    """Merender grid asimetris 3 kartu KPI sensor + 4 kartu progress bergaya referensi."""
-    suhu = d.get("suhu")
-    hum = d.get("hum")
-    ph = d.get("ph")
+    """Merender grid asimetris 3 kartu KPI sensor + 4 kartu progress."""
+    suhu_air = d.get("suhu_air") if d.get("suhu_air") is not None else d.get("suhu")
     jarak = d.get("jarak")
-    ppm = d.get("ppm")
+    tinggi_tandon = st.session_state.get("tinggi_tandon_cm", TINGGI_TANDON_DEFAULT)
+    batas_kurang = st.session_state.get("batas_kurang_cm", JARAK_AIR_KURANG)
 
-    s_suhu = status_parameter("suhu", suhu)
-    s_hum = status_parameter("hum", hum)
-    s_ph = status_parameter("ph", ph)
+    s_suhu = status_parameter("suhu_air", suhu_air)
+    s_jarak = status_parameter("jarak", jarak)
+    air_pct = hitung_persen_air(jarak, tinggi_tandon) if jarak is not None else 0
 
     def kpi_card_html(icon, bg_icon, label, val_str, status_p, desc):
         c_status = HEX_LABEL.get(status_p, "#64748B")
@@ -887,20 +878,15 @@ def render_kpi_grid(d, pred, dosing_count):
 
     left_cards = f"""
     <div class="kpi-grid-3">
-        {kpi_card_html("🌡️", "#DCFCE7", "Suhu Udara", "-" if suhu is None else f"{suhu:.1f}°C", s_suhu, deskripsi_sensor("suhu", s_suhu))}
-        {kpi_card_html("💧", "#E0F2FE", "Kelembapan", "-" if hum is None else f"{hum:.0f}%", s_hum, deskripsi_sensor("hum", s_hum))}
-        {kpi_card_html("🧪", "#ECFDF5", "pH Larutan", "-" if ph is None else f"{ph:.2f}", s_ph, deskripsi_sensor("ph", s_ph))}
+        {kpi_card_html("🌡️", "#DCFCE7", "Suhu Air Tandon", "-" if suhu_air is None else f"{suhu_air:.1f}°C", s_suhu, deskripsi_sensor("suhu_air", s_suhu))}
+        {kpi_card_html("📏", "#E0F2FE", "Jarak Ultrasonik", "-" if jarak is None else f"{jarak:.0f} cm", s_jarak, deskripsi_sensor("jarak", s_jarak))}
+        {kpi_card_html("💧", "#ECFDF5", "Kapasitas Air Tandon", "-" if jarak is None else f"{air_pct}%", s_jarak, f"Tinggi tandon referensi {tinggi_tandon:.0f} cm.")}
     </div>
     """
 
-    # Hitung persentase progress bar untuk 4 kartu kanan (2x2)
-    air_pct = max(5, min(100, int(((260 - jarak) / 160) * 100))) if jarak is not None else 0
-    air_val = f"{jarak:.0f} cm" if jarak is not None else "-"
-    air_status = status_parameter("jarak", jarak)
-
-    ppm_pct = max(5, min(100, int((ppm / 1000) * 100))) if ppm is not None else 0
-    ppm_val = f"{ppm:.0f} ppm" if ppm is not None else "-"
-    ppm_status = status_parameter("ppm", ppm)
+    air_val = f"{jarak:.0f} cm ({air_pct}%)" if jarak is not None else "-"
+    suhu_pct = max(5, min(100, int(((suhu_air - 10) / 30) * 100))) if suhu_air is not None else 0
+    suhu_val = f"{suhu_air:.1f} °C" if suhu_air is not None else "-"
 
     dosing_pct = max(6, min(100, int((dosing_count / MAX_DOSES_PER_HOUR) * 100))) if dosing_count > 0 else 6
     dosing_alasan = html.escape(str(pred.get("dosing_alasan", "-"))) if pred else "menunggu data"
@@ -919,25 +905,25 @@ def render_kpi_grid(d, pred, dosing_count):
                 </div>
                 <div class="prog-val">{air_val}</div>
             </div>
-            <div class="prog-track"><div class="prog-fill" style="width:{air_pct}%; background:#2563EB;"></div></div>
-            <div class="prog-sub">Status air: {air_status} (kurang ≥ {JARAK_AIR_KURANG} cm)</div>
+            <div class="prog-track"><div class="prog-fill" style="width:{max(air_pct, 5)}%; background:#2563EB;"></div></div>
+            <div class="prog-sub">Status: {s_jarak} (Pompa Aquarium isi jika ≥ {batas_kurang:.0f} cm)</div>
         </div>
         <div class="prog-card">
             <div class="prog-top">
                 <div class="prog-left">
-                    <div class="icon-badge" style="background:#F3E8FF;">🌿</div>
-                    <div class="prog-title">Konsentrasi PPM</div>
+                    <div class="icon-badge" style="background:#E0F2FE;">🌡️</div>
+                    <div class="prog-title">Kestabilan Suhu Air</div>
                 </div>
-                <div class="prog-val">{ppm_val}</div>
+                <div class="prog-val">{suhu_val}</div>
             </div>
-            <div class="prog-track"><div class="prog-fill" style="width:{ppm_pct}%; background:#9333EA;"></div></div>
-            <div class="prog-sub">Target ideal 560–840 ppm ({ppm_status})</div>
+            <div class="prog-track"><div class="prog-fill" style="width:{suhu_pct}%; background:#0EA5E9;"></div></div>
+            <div class="prog-sub">Target ideal {SUHU_AIR_MIN:.0f}–{SUHU_AIR_MAX:.0f}°C ({s_suhu})</div>
         </div>
         <div class="prog-card">
             <div class="prog-top">
                 <div class="prog-left">
                     <div class="icon-badge" style="background:#FCE7F3;">💉</div>
-                    <div class="prog-title">Dosing Nutrisi</div>
+                    <div class="prog-title">Aktivitas Pompa</div>
                 </div>
                 <div class="prog-val">{dosing_count} / {MAX_DOSES_PER_HOUR}</div>
             </div>
@@ -953,7 +939,7 @@ def render_kpi_grid(d, pred, dosing_count):
                 <div class="prog-val">{pred_lbl} · {conf_pct}%</div>
             </div>
             <div class="prog-track"><div class="prog-fill" style="width:{max(conf_pct, 5)}%; background:{pred_color};"></div></div>
-            <div class="prog-sub">Keyakinan klasifikasi kondisi selada</div>
+            <div class="prog-sub">Keyakinan klasifikasi kondisi tandon</div>
         </div>
     </div>
     """
@@ -1041,11 +1027,8 @@ def grafik_sensor(df, metrik, menit):
     fig = go.Figure()
     if metrik == "Semua (Normalisasi)":
         palette = {
-            "suhu": "#0EA5E9",
-            "hum": "#12944E",
+            "suhu_air": "#0EA5E9",
             "jarak": "#6366F1",
-            "ph": "#F59E0B",
-            "ppm": "#EC4899",
         }
         for f in FITUR:
             k = f["k"]
@@ -1077,19 +1060,14 @@ def grafik_sensor(df, metrik, menit):
                 fillcolor="rgba(18, 148, 78, 0.08)",
             )
         )
-        if metrik == "suhu":
-            fig.add_hline(y=32, line_dash="dash", line_color="#EA580C", annotation_text="Waspada (>32°C)")
-            fig.add_hline(y=36, line_dash="dash", line_color="#DC2626", annotation_text="Kritis (>36°C)")
-        elif metrik == "hum":
-            fig.add_hline(y=65, line_dash="dash", line_color="#EA580C", annotation_text="Waspada (>65%)")
-            fig.add_hline(y=78, line_dash="dash", line_color="#DC2626", annotation_text="Kritis (>78%)")
+        if metrik == "suhu_air":
+            fig.add_hrect(y0=SUHU_AIR_MIN, y1=SUHU_AIR_MAX, fillcolor="#12944E", opacity=0.08, line_width=0, annotation_text="Suhu Air Ideal (20–30°C)")
+            fig.add_hline(y=SUHU_AIR_MAX, line_dash="dash", line_color="#DC2626", annotation_text=f"Batas Panas (>{SUHU_AIR_MAX:.0f}°C)")
         elif metrik == "jarak":
-            fig.add_hline(y=JARAK_AIR_KURANG, line_dash="dash", line_color="#DC2626", annotation_text=f"Air Kurang (>={JARAK_AIR_KURANG}cm)")
-        elif metrik == "ph":
-            fig.add_hrect(y0=PH_MIN_IDEAL, y1=PH_MAX_IDEAL, fillcolor="#12944E", opacity=0.08, line_width=0, annotation_text="pH Ideal (5.5–6.2)")
-        elif metrik == "ppm":
-            fig.add_hrect(y0=560, y1=840, fillcolor="#12944E", opacity=0.08, line_width=0, annotation_text="PPM Ideal")
-            fig.add_hline(y=PPM_BATAS_DOSING, line_dash="dot", line_color="#9333EA", annotation_text="Perlu Nutrisi (<560)")
+            batas_waspada = st.session_state.get("batas_waspada_cm", JARAK_AIR_WASPADA)
+            batas_kurang = st.session_state.get("batas_kurang_cm", JARAK_AIR_KURANG)
+            fig.add_hline(y=batas_waspada, line_dash="dot", line_color="#D97706", annotation_text=f"Waspada (>={batas_waspada:.0f}cm)")
+            fig.add_hline(y=batas_kurang, line_dash="dash", line_color="#DC2626", annotation_text=f"Air Kurang (>={batas_kurang:.0f}cm)")
         yaxis_title = f"{meta['n']} ({meta['u']})" if meta["u"] else meta["n"]
     else:
         st.info("Parameter belum tersedia di data masuk.")
@@ -1121,9 +1099,9 @@ def render_tabel_sensor(df, key_prefix="tbl", max_rows=None):
 
     kolom_tampil = [
         c for c in [
-            "ts", "suhu", "hum", "jarak", "ph", "ppm",
+            "ts", "suhu_air", "jarak",
             "pred_label", "pred_confidence",
-            "sirkulasi", "ab_a", "ab_b", "ph_down", "ph_up", "refill",
+            "pompa_aquarium", "peristaltik_1", "peristaltik_2",
             "dosing_alasan", "sumber",
         ] if c in df_view.columns
     ]
@@ -1134,25 +1112,19 @@ def render_tabel_sensor(df, key_prefix="tbl", max_rows=None):
         df_view["pred_confidence"] = df_view["pred_confidence"].apply(
             lambda v: f"{v * 100:.1f}%" if pd.notna(v) else "-"
         )
-    for ak in ["sirkulasi", "ab_a", "ab_b", "ph_down", "ph_up", "refill"]:
+    for ak in ["pompa_aquarium", "peristaltik_1", "peristaltik_2"]:
         if ak in df_view.columns:
             df_view[ak] = df_view[ak].apply(lambda v: "ON" if v == 1 else "OFF")
 
     rename_map = {
         "ts": "Waktu",
-        "suhu": "Suhu (°C)",
-        "hum": "Kelembapan (%)",
+        "suhu_air": "Suhu Air (°C)",
         "jarak": "Jarak Air (cm)",
-        "ph": "pH",
-        "ppm": "PPM",
         "pred_label": "Prediksi AI/ML",
         "pred_confidence": "Confidence",
-        "sirkulasi": "Sirkulasi AC",
-        "ab_a": "AB Mix A",
-        "ab_b": "AB Mix B",
-        "ph_down": "pH-",
-        "ph_up": "pH+",
-        "refill": "Refill",
+        "pompa_aquarium": "Pompa Aquarium",
+        "peristaltik_1": "Peristaltik 1 (A)",
+        "peristaltik_2": "Peristaltik 2 (B)",
         "dosing_alasan": "Aksi / Alasan",
         "sumber": "Sumber",
     }
@@ -1204,7 +1176,7 @@ def kirim_perintah_manual(client, mqtt_ok, simulasi, payload_dict, deskripsi):
         if k in st.session_state.manual_actuators
     })
     if payload_dict.get("stop_all") == "ON":
-        for k in ["ab_a", "ab_b", "ph_down", "ph_up", "refill"]:
+        for k in ["pompa_aquarium", "peristaltik_1", "peristaltik_2"]:
             st.session_state.manual_actuators[k] = 0
 
     full_payload = {
@@ -1233,7 +1205,7 @@ def kirim_perintah_manual(client, mqtt_ok, simulasi, payload_dict, deskripsi):
 
 
 def render_manual_control_panel(client, mqtt_ok, simulasi):
-    """Panel kontrol manual operator saat mode MANUAL aktif."""
+    """Panel kontrol manual operator untuk 1 Pompa Aquarium & 2 Pompa Peristaltik."""
     ma = st.session_state.manual_actuators
     with st.container(border=True):
         h1, h2 = st.columns([2.2, 1.0], vertical_alignment="center")
@@ -1241,7 +1213,7 @@ def render_manual_control_panel(client, mqtt_ok, simulasi):
             st.subheader("🛠️ Panel Kontrol Manual Operator")
             st.caption(
                 "Mode MANUAL aktif — prediksi model ML tetap dipantau, namun seluruh pompa & pilot lamp "
-                "mengikuti perintah langsung operator (tetap dibatasi hard-cap pulsa pengaman 3–5 detik di ESP32)."
+                "mengikuti perintah langsung operator (tetap dilindungi cutoff anti-meluap & hard-cap pulsa di ESP32)."
             )
         with h2:
             if st.button("🤖 Kembalikan ke Mode AUTO (ML)", type="primary", width="stretch", key="btn_back_auto"):
@@ -1252,46 +1224,38 @@ def render_manual_control_panel(client, mqtt_ok, simulasi):
 
         c1, c2, c3, c4 = st.columns(4)
         with c1:
-            sirk_is_on = ma.get("sirkulasi", 1) == 1
-            lbl_sirk = "⚪ Matikan Sirkulasi AC" if sirk_is_on else "🟢 Nyalakan Sirkulasi AC"
-            if st.button(lbl_sirk, width="stretch", key="man_sirk"):
-                nxt = "OFF" if sirk_is_on else "ON"
-                kirim_perintah_manual(client, mqtt_ok, simulasi, {"sirkulasi": nxt}, f"Pompa Sirkulasi AC -> {nxt}")
-                st.rerun()
+            if st.button("🌊 Pulsa Pompa Aquarium (5 dtk)", width="stretch", key="man_aq_pulse"):
+                kirim_perintah_manual(client, mqtt_ok, simulasi, {"pompa_aquarium": "PULSE"}, "Pulsa Pompa Aquarium (Refill Air)")
+                st.toast("Pulsa Pompa Aquarium (Refill) dipicu!")
         with c2:
-            if st.button("💧 Pulsa AB Mix A (3 dtk)", width="stretch", key="man_aba"):
-                kirim_perintah_manual(client, mqtt_ok, simulasi, {"ab_a": "PULSE"}, "Pulsa Nutrisi AB Mix A")
-                st.toast("Pulsa AB Mix A dipicu!")
+            aq_is_on = ma.get("pompa_aquarium", 0) == 1
+            lbl_aq = "⚪ Matikan Pompa Aquarium" if aq_is_on else "🟢 Nyalakan Pompa Aquarium"
+            if st.button(lbl_aq, width="stretch", key="man_aq_toggle"):
+                nxt = "OFF" if aq_is_on else "ON"
+                kirim_perintah_manual(client, mqtt_ok, simulasi, {"pompa_aquarium": nxt}, f"Pompa Aquarium -> {nxt}")
+                st.rerun()
         with c3:
-            if st.button("💧 Pulsa AB Mix B (3 dtk)", width="stretch", key="man_abb"):
-                kirim_perintah_manual(client, mqtt_ok, simulasi, {"ab_b": "PULSE"}, "Pulsa Nutrisi AB Mix B")
-                st.toast("Pulsa AB Mix B dipicu!")
+            if st.button("💧 Pulsa Peristaltik 1 (AB Mix A)", width="stretch", key="man_p1"):
+                kirim_perintah_manual(client, mqtt_ok, simulasi, {"peristaltik_1": "PULSE"}, "Pulsa Peristaltik 1 (AB Mix A)")
+                st.toast("Pulsa Peristaltik 1 (AB Mix A) dipicu!")
         with c4:
-            if st.button("💧 Pulsa AB Mix A + B", width="stretch", key="man_abab"):
+            if st.button("💧 Pulsa Peristaltik 2 (AB Mix B)", width="stretch", key="man_p2"):
+                kirim_perintah_manual(client, mqtt_ok, simulasi, {"peristaltik_2": "PULSE"}, "Pulsa Peristaltik 2 (AB Mix B)")
+                st.toast("Pulsa Peristaltik 2 (AB Mix B) dipicu!")
+
+        c5, c6 = st.columns(2)
+        with c5:
+            if st.button("🧪 Pulsa Peristaltik 1 + 2 (AB Mix A & B)", width="stretch", key="man_p12"):
                 kirim_perintah_manual(
                     client, mqtt_ok, simulasi,
-                    {"ab_a": "PULSE", "ab_b": "PULSE"},
-                    "Pulsa Nutrisi AB Mix A & B",
+                    {"peristaltik_1": "PULSE", "peristaltik_2": "PULSE"},
+                    "Pulsa Peristaltik 1 & 2 (AB Mix A & B)",
                 )
-                st.toast("Pulsa AB Mix A & B dipicu!")
-
-        c5, c6, c7, c8 = st.columns(4)
-        with c5:
-            if st.button("🧪 Pulsa pH Down (pH-)", width="stretch", key="man_phd"):
-                kirim_perintah_manual(client, mqtt_ok, simulasi, {"ph_down": "PULSE"}, "Pulsa Koreksi pH-")
-                st.toast("Pulsa pH Down dipicu!")
+                st.toast("Pulsa Peristaltik 1 & 2 dipicu!")
         with c6:
-            if st.button("🧪 Pulsa pH Up (pH+)", width="stretch", key="man_phu"):
-                kirim_perintah_manual(client, mqtt_ok, simulasi, {"ph_up": "PULSE"}, "Pulsa Koreksi pH+")
-                st.toast("Pulsa pH Up dipicu!")
-        with c7:
-            if st.button("🌊 Pulsa Refill Air (5 dtk)", width="stretch", key="man_ref"):
-                kirim_perintah_manual(client, mqtt_ok, simulasi, {"refill": "PULSE"}, "Pulsa Refill Air Baku")
-                st.toast("Pulsa Refill Air dipicu!")
-        with c8:
-            if st.button("🛑 Stop Semua Pulsa", type="primary", width="stretch", key="man_stop"):
-                kirim_perintah_manual(client, mqtt_ok, simulasi, {"stop_all": "ON"}, "Emergency Stop Semua Pulsa")
-                st.warning("Perintah hentikan semua pulsa dikirim.")
+            if st.button("🛑 Stop Semua Pompa", type="primary", width="stretch", key="man_stop"):
+                kirim_perintah_manual(client, mqtt_ok, simulasi, {"stop_all": "ON"}, "Emergency Stop Semua Pompa")
+                st.warning("Perintah hentikan semua pompa dikirim.")
 
         p1, p2, p3, p4 = st.columns([1, 1, 1, 1.5], vertical_alignment="center")
         if p1.button("🟢 Pilot Hijau", width="stretch", key="man_ph"):
@@ -1509,6 +1473,35 @@ with st.sidebar:
                 st.session_state.mqtt_dev = dev_in.strip() or "bitbyte_ml_uniku"
                 st.success("Konfigurasi MQTT tersimpan di sesi ini.")
 
+    with st.expander("📏 Kalibrasi Tandon & Batas Air", expanded=False):
+        with st.form("form_kalibrasi_tandon"):
+            tandon_in = st.number_input(
+                "Tinggi Tandon Total (cm)",
+                min_value=10.0,
+                max_value=300.0,
+                value=float(st.session_state.tinggi_tandon_cm),
+                step=1.0,
+            )
+            waspada_in = st.number_input(
+                "Batas Waspada Air (cm)",
+                min_value=5.0,
+                max_value=280.0,
+                value=float(st.session_state.batas_waspada_cm),
+                step=1.0,
+            )
+            kurang_in = st.number_input(
+                "Batas Air Kurang -> Pompa Aquarium (cm)",
+                min_value=5.0,
+                max_value=290.0,
+                value=float(st.session_state.batas_kurang_cm),
+                step=1.0,
+            )
+            if st.form_submit_button("Simpan Parameter Tandon", width="stretch"):
+                st.session_state.tinggi_tandon_cm = float(tandon_in)
+                st.session_state.batas_waspada_cm = float(waspada_in)
+                st.session_state.batas_kurang_cm = float(kurang_in)
+                st.success("Parameter tandon diperbarui.")
+
     with st.expander("🤖 Model AI/ML (.pkl)", expanded=False):
         uploaded_model = st.file_uploader("Unggah model .pkl (opsional)", type=["pkl"])
         bundle, model_source = find_model_bundle(uploaded_model)
@@ -1569,14 +1562,9 @@ elif st.session_state.active_menu == "uji_ml":
 
         with st.form("form_uji_prediksi"):
             c1, c2, c3 = st.columns(3)
-            in_suhu = c1.number_input("Suhu (°C)", min_value=0.0, max_value=60.0, value=27.5, step=0.5)
-            in_hum = c2.number_input("Kelembapan (%)", min_value=0.0, max_value=100.0, value=58.0, step=1.0)
-            in_jarak = c3.number_input("Jarak air (cm)", min_value=0.0, max_value=400.0, value=150.0, step=1.0)
-
-            c4, c5, c6 = st.columns(3)
-            in_ph = c4.number_input("pH Larutan", min_value=0.0, max_value=14.0, value=6.0, step=0.1)
-            in_ppm = c5.number_input("TDS / PPM", min_value=0.0, max_value=2000.0, value=700.0, step=10.0)
-            in_catatan = c6.text_input("Catatan skenario (opsional)", value=st.session_state.catatan_sesi)
+            in_suhu_air = c1.number_input("Suhu Air (°C)", min_value=0.0, max_value=60.0, value=25.0, step=0.5)
+            in_jarak = c2.number_input("Jarak Air Ultrasonik (cm)", min_value=0.0, max_value=300.0, value=14.0, step=1.0)
+            in_catatan = c3.text_input("Catatan skenario (opsional)", value=st.session_state.catatan_sesi)
 
             simpan_ke_riwayat = st.checkbox("Tambahkan hasil uji ke riwayat tabel simulasi", value=True)
             submitted = st.form_submit_button("🔍 Jalankan Prediksi AI/ML", type="primary", width="stretch")
@@ -1584,11 +1572,8 @@ elif st.session_state.active_menu == "uji_ml":
     if submitted:
         st.session_state.catatan_sesi = in_catatan
         sensor_input = {
-            "suhu": float(in_suhu),
-            "hum": float(in_hum),
+            "suhu_air": float(in_suhu_air),
             "jarak": float(in_jarak),
-            "ph": float(in_ph),
-            "ppm": float(in_ppm),
         }
         pred_res = predict_with_bundle(sensor_input, bundle, model_source)
         label = pred_res["label"]
@@ -1620,13 +1605,11 @@ elif st.session_state.active_menu == "uji_ml":
                 (f"{p['emoji']} {p['n']}" for p in PILOT_LAMPS if aksi.get(p["k"]) == 1),
                 "-",
             )
-            r1, r2, r3, r4, r5, r6 = st.columns(6)
+            r1, r2, r3, r4 = st.columns(4)
             r1.metric("Pilot Lamp", pilot_aktif.split(" ")[1] if " " in pilot_aktif else pilot_aktif)
-            r2.metric("Sirkulasi AC", "ON" if aksi["sirkulasi"] else "OFF")
-            r3.metric("AB Mix A & B", "PULSE" if aksi["ab_a"] else "OFF")
-            r4.metric("Pompa pH-", "PULSE" if aksi["ph_down"] else "OFF")
-            r5.metric("Pompa pH+", "PULSE" if aksi["ph_up"] else "OFF")
-            r6.metric("Refill Air", "PULSE" if aksi["refill"] else "OFF")
+            r2.metric("Pompa Aquarium (Refill)", "PULSE" if aksi["pompa_aquarium"] else "OFF")
+            r3.metric("Peristaltik 1 (AB Mix A)", "PULSE" if aksi["peristaltik_1"] else "OFF")
+            r4.metric("Peristaltik 2 (AB Mix B)", "PULSE" if aksi["peristaltik_2"] else "OFF")
 
             if pred_res.get("probs"):
                 st.markdown("**Probabilitas Kelas:**")
@@ -1738,13 +1721,23 @@ elif st.session_state.active_menu == "ai_assistant":
             d_cur = dict(st.session_state.sim_hist[-1]) if st.session_state.sim_hist else None
             p_cur = dict(st.session_state.sim_last_pred) if st.session_state.sim_last_pred else None
 
+        tinggi_tandon = st.session_state.get("tinggi_tandon_cm", TINGGI_TANDON_DEFAULT)
+        batas_waspada = st.session_state.get("batas_waspada_cm", JARAK_AIR_WASPADA)
+        batas_kurang = st.session_state.get("batas_kurang_cm", JARAK_AIR_KURANG)
         baris = [
-            "Sistem: Smart Hydroponics AIoT Selada (Target pH 5.5-6.2, TDS 560-840 PPM, Jarak air normal < 190 cm)."
+            f"Sistem: Smart Hydroponics AIoT Kangkung (Sensor: Suhu Air DS18B20 & Ultrasonik HC-SR04; "
+            f"Aktuator: 1 Pompa Aquarium refill tandon + 2 Pompa Peristaltik AB Mix A & B). "
+            f"Target suhu air ideal {SUHU_AIR_MIN}-{SUHU_AIR_MAX}°C, Tinggi tandon {tinggi_tandon:.0f} cm, "
+            f"Waspada >= {batas_waspada:.0f} cm, Air Kurang >= {batas_kurang:.0f} cm."
         ]
         if d_cur:
+            suhu_cur = d_cur.get("suhu_air") if d_cur.get("suhu_air") is not None else d_cur.get("suhu")
             baris.append(
-                f"Pembacaan sensor aktual: Suhu={d_cur.get('suhu')}°C, Kelembapan={d_cur.get('hum')}%, "
-                f"Jarak Air={d_cur.get('jarak')} cm, pH={d_cur.get('ph')}, PPM={d_cur.get('ppm')}."
+                f"Pembacaan sensor aktual: Suhu Air={suhu_cur}°C, "
+                f"Jarak Air Ultrasonik={d_cur.get('jarak')} cm, "
+                f"Pompa Aquarium={'ON' if d_cur.get('pompa_aquarium') == 1 else 'OFF'}, "
+                f"Peristaltik 1={'ON' if d_cur.get('peristaltik_1') == 1 else 'OFF'}, "
+                f"Peristaltik 2={'ON' if d_cur.get('peristaltik_2') == 1 else 'OFF'}."
             )
         else:
             baris.append("Pembacaan sensor aktual: BELUM ADA DATA MASUK.")
@@ -1761,7 +1754,7 @@ elif st.session_state.active_menu == "ai_assistant":
 
         if not df_ctx.empty:
             ringkas = []
-            for col in ["ph", "ppm", "jarak", "suhu"]:
+            for col in ["suhu_air", "jarak"]:
                 if col in df_ctx.columns and df_ctx[col].notna().any():
                     s = pd.to_numeric(df_ctx[col], errors="coerce").dropna()
                     if not s.empty:
@@ -1777,7 +1770,7 @@ elif st.session_state.active_menu == "ai_assistant":
     def panggil_gemini(pertanyaan, konteks, api_key):
         """Memanggil Gemini API (gemini-2.5-flash) dengan batas keamanan anti-halusinasi."""
         system_msg = (
-            "Anda adalah AI Assistant agronomi untuk proyek Smart Hydroponics Selada (Bit&Byte). "
+            "Anda adalah AI Assistant agronomi untuk proyek Smart Hydroponics Kangkung (Bit&Byte). "
             "Jawab dalam Bahasa Indonesia yang jelas, ringkas, dan praktis. "
             "ATURAN WAJIB: Gunakan HANYA angka sensor, label prediksi ML, dan ringkasan historis dari "
             "KONTEKS AKTUAL di bawah. DILARANG mengarang angka sensor atau prediksi yang tidak ada di konteks. "
@@ -1801,7 +1794,7 @@ elif st.session_state.active_menu == "ai_assistant":
     with st.container(border=True):
         st.subheader("💬 AI Assistant Agronomi (Gemini 2.5 Flash)")
         st.caption(
-            "Tanyakan kondisi larutan nutrisi selada atau hasil prediksi ML dalam bahasa alami. "
+            "Tanyakan kondisi larutan nutrisi kangkung atau hasil prediksi ML dalam bahasa alami. "
             "Jika layanan Gemini/internet mati, sistem inti ML & aktuator tetap berjalan normal."
         )
 
@@ -1824,20 +1817,20 @@ elif st.session_state.active_menu == "ai_assistant":
         st.markdown("**Pertanyaan Cepat:**")
         qp1, qp2, qp3, qp4 = st.columns(4)
         quick_q = None
-        if qp1.button("Analisis kondisi saat ini", width="stretch"):
-            quick_q = "Bagaimana kondisi larutan hidroponik selada saat ini berdasarkan data sensor dan prediksi ML?"
-        if qp2.button("Apakah aman dosing?", width="stretch"):
-            quick_q = "Apakah aman melakukan dosing nutrisi atau koreksi pH sekarang? Jelaskan alasannya."
+        if qp1.button("Analisis kondisi tandon", width="stretch"):
+            quick_q = "Bagaimana kondisi suhu air dan level air tandon hidroponik kangkung saat ini berdasarkan data sensor dan prediksi ML?"
+        if qp2.button("Perlu isi air / nutrisi?", width="stretch"):
+            quick_q = "Apakah Pompa Aquarium perlu mengisi air atau Peristaltik 1 & 2 perlu dosing AB Mix sekarang? Jelaskan alasannya."
         if qp3.button("Ringkas tren historis", width="stretch"):
-            quick_q = "Ringkas tren historis pH, PPM, dan jarak air tandon dari data yang tercatat."
+            quick_q = "Ringkas tren historis suhu air dan jarak ultrasonik tandon dari data yang tercatat."
         if qp4.button("🗑️ Bersihkan Chat", width="stretch"):
             st.session_state.ai_messages = []
             st.rerun()
 
         with st.form("form_ai_assistant", clear_on_submit=True):
             prompt_in = st.text_input(
-                "Tulis pertanyaan Anda tentang kondisi hidroponik selada...",
-                placeholder="Contoh: Kenapa statusnya Perlu_Nutrisi dan apa tindakan yang disarankan?",
+                "Tulis pertanyaan Anda tentang kondisi hidroponik kangkung...",
+                placeholder="Contoh: Kenapa statusnya Air_Kurang dan kapan Pompa Aquarium menyala?",
             )
             kirim_ai = st.form_submit_button("Kirim Pertanyaan", type="primary", width="stretch")
 

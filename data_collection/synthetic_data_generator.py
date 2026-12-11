@@ -5,7 +5,8 @@ ALAT BANTU TESTING PIPELINE -- BUKAN dataset final untuk dikumpulkan ke dosen.
 
 Panduan SIC Batch 8 mewajibkan dataset riil dari pembacaan sensor tandon.
 Skrip ini HANYA untuk menguji pipeline train_model.py dan dashboard berjalan
-dengan skema 4 kelas sebelum pengambilan data sensor riil selesai.
+dengan skema 4 kelas (suhu_air + jarak ultrasonik) sebelum pengambilan data
+sensor riil selesai.
 
 Pemakaian:
     pip install pandas
@@ -16,42 +17,30 @@ import random
 
 import pandas as pd
 
-KELAS = ["Optimal", "Perlu_Nutrisi", "Perlu_Koreksi_pH", "Air_Kurang"]
+KELAS = ["Optimal", "Waspada_Air", "Suhu_Air_Abnormal", "Air_Kurang"]
 
 
 def buat_baris(kelas):
     if kelas == "Optimal":
         return dict(
-            suhu=round(random.uniform(24.0, 29.5), 1),
-            hum=round(random.uniform(50.0, 68.0), 0),
-            jarak=round(random.uniform(110.0, 175.0), 0),
-            ph=round(random.uniform(5.55, 6.15), 2),
-            ppm=round(random.uniform(580.0, 820.0), 0),
+            suhu_air=round(random.uniform(21.0, 29.0), 1),
+            jarak=round(random.uniform(7.0, 19.0), 0),
         )
-    if kelas == "Perlu_Nutrisi":
+    if kelas == "Waspada_Air":
         return dict(
-            suhu=round(random.uniform(24.5, 30.5), 1),
-            hum=round(random.uniform(50.0, 70.0), 0),
-            jarak=round(random.uniform(115.0, 178.0), 0),
-            ph=round(random.uniform(5.55, 6.15), 2),
-            ppm=round(random.uniform(320.0, 545.0), 0),
+            suhu_air=round(random.uniform(21.0, 29.0), 1),
+            jarak=round(random.uniform(20.0, 24.0), 0),
         )
-    if kelas == "Perlu_Koreksi_pH":
-        ph_val = random.choice([random.uniform(4.4, 5.4), random.uniform(6.3, 7.6)])
+    if kelas == "Suhu_Air_Abnormal":
+        suhu_val = random.choice([random.uniform(15.0, 19.5), random.uniform(30.5, 36.0)])
         return dict(
-            suhu=round(random.uniform(24.5, 31.0), 1),
-            hum=round(random.uniform(50.0, 72.0), 0),
-            jarak=round(random.uniform(115.0, 180.0), 0),
-            ph=round(ph_val, 2),
-            ppm=round(random.uniform(570.0, 830.0), 0),
+            suhu_air=round(suhu_val, 1),
+            jarak=round(random.uniform(8.0, 23.0), 0),
         )
     # Air_Kurang
     return dict(
-        suhu=round(random.uniform(25.0, 32.0), 1),
-        hum=round(random.uniform(48.0, 72.0), 0),
-        jarak=round(random.uniform(195.0, 245.0), 0),
-        ph=round(random.uniform(5.3, 6.5), 2),
-        ppm=round(random.uniform(500.0, 860.0), 0),
+        suhu_air=round(random.uniform(20.0, 31.0), 1),
+        jarak=round(random.uniform(25.0, 38.0), 0),
     )
 
 
