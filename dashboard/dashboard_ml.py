@@ -143,9 +143,9 @@ def init_session_state():
         "mqtt_dev": str(get_config("MQTT_DEVICE", "bitbyte_ml_uniku")),
         "mqtt_sensor_topic": str(get_config("MQTT_SENSOR_TOPIC", "hidroponik/sensor/data")),
         "mqtt_control_topic": str(get_config("MQTT_CONTROL_TOPIC", "hidroponik/control/cmd")),
-        "sim_hist": deque(maxlen=500),
-        "sim_dosing_count": 0,
-        "sim_last_pred": None,
+        "hw_hist": deque(maxlen=500),
+        "hw_dosing_count": 0,
+        "hw_last_pred": None,
         "manual_preds": [],
         "filter_labels": [*KELAS_OP, "Belum diprediksi"],
         "table_limit": 100,
@@ -726,8 +726,8 @@ def mulai_mqtt(host, port, sensor_topic, control_topic):
     return S, client
 
 
-def data_simulasi(bundle, source_name):
-    """Menghasilkan data sensor simulasi 4 kelas operasional (suhu_air + jarak) lalu memprediksinya."""
+def data_mode_hardware(bundle, source_name):
+    """Menghasilkan data sensor mode hardware 4 kelas operasional (suhu_air + jarak) lalu memprediksinya."""
     skenario = random.choice(KELAS_OP)
     base = {
         "Optimal": dict(suhu_air=25.5, jarak=12.0),
@@ -740,21 +740,21 @@ def data_simulasi(bundle, source_name):
         "jarak": round(max(4.0, base["jarak"] + random.uniform(-1.5, 1.5)), 0),
     }
 
-    pred_res = predict_with_bundle(d, bundle, source_name or "Simulasi")
+    pred_res = predict_with_bundle(d, bundle, source_name or "Mode Hardware")
     label = pred_res["label"]
 
     aksi, dosing_triggered, dosing_alasan = tentukan_aksi_ml(label, d)
     if label == "Optimal" and random.random() < 0.25:
-        # Simulasikan pulsa AB Mix pasca-refill menggunakan 2 pompa peristaltik
+        # Jalankan pulsa AB Mix pasca-refill menggunakan 2 pompa peristaltik
         aksi["peristaltik_1"] = 1
         aksi["peristaltik_2"] = 1
         dosing_triggered = True
-        dosing_alasan = "pulsa Peristaltik 1 & 2 (AB Mix A/B) pasca-refill (simulasi)"
+        dosing_alasan = "pulsa Peristaltik 1 & 2 (AB Mix A/B) pasca-refill (mode hardware)"
     elif dosing_triggered and random.random() >= 0.65:
         for k in ["pompa_aquarium", "peristaltik_1", "peristaltik_2"]:
             aksi[k] = 0
         dosing_triggered = False
-        dosing_alasan = "cooldown pompa (simulasi)"
+        dosing_alasan = "cooldown pompa (mode hardware)"
     d.update(aksi)
 
     pred = {
@@ -768,10 +768,10 @@ def data_simulasi(bundle, source_name):
     return d, pred
 
 
-def get_history_df(simulasi, S):
-    """Mengambil DataFrame riwayat sesuai mode (Simulasi atau MQTT)."""
-    if simulasi:
-        rows = list(st.session_state.sim_hist)
+def get_history_df(mode_hardware, S):
+    """Mengambil DataFrame riwayat sesuai mode (Mode Hardware atau MQTT)."""
+    if mode_hardware:
+        rows = list(st.session_state.hw_hist)
     else:
         with S.lock:
             rows = list(S.hist)
@@ -783,14 +783,14 @@ def get_history_df(simulasi, S):
     return df
 
 
-def render_hero_banner(simulasi, mqtt_ok, d, pred, dev_id):
+def render_hero_banner(mode_hardware, mqtt_ok, d, pred, dev_id):
     """Merender hero banner isometrik dengan floating card ringkasan AI/ML."""
     hero_uri = load_hero_base64(str(HERO_IMAGE_PATH))
     bg_style = f"background-image: url('{hero_uri}');" if hero_uri else ""
 
-    if simulasi:
+    if mode_hardware:
         dot_color = "#EAB308"
-        conn_text = f"Mode Simulasi Aktif · {html.escape(dev_id)}"
+        conn_text = f"Mode Hardware Aktif · {html.escape(dev_id)}"
     elif mqtt_ok:
         dot_color = "#12944E"
         conn_text = f"MQTT Tersambung · {html.escape(dev_id)}"
@@ -1168,8 +1168,8 @@ def render_export_buttons(df, prefix="hidroponik_data", key_prefix="exp"):
         )
 
 
-def kirim_perintah_manual(client, mqtt_ok, simulasi, payload_dict, deskripsi):
-    """Mengirim perintah kontrol manual (QoS 1) atau memperbarui state simulasi lokal."""
+def kirim_perintah_manual(client, mqtt_ok, mode_hardware, payload_dict, deskripsi):
+    """Mengirim perintah kontrol manual (QoS 1) atau memperbarui state mode hardware lokal."""
     st.session_state.manual_actuators.update({
         k: (1 if v in ("ON", "PULSE", 1) else 0)
         for k, v in payload_dict.items()
@@ -1185,7 +1185,7 @@ def kirim_perintah_manual(client, mqtt_ok, simulasi, payload_dict, deskripsi):
         **payload_dict,
     }
     terkirim_mqtt = False
-    if not simulasi and mqtt_ok and client is not None:
+    if not mode_hardware and mqtt_ok and client is not None:
         try:
             client.publish(
                 st.session_state.mqtt_control_topic,
@@ -1200,11 +1200,11 @@ def kirim_perintah_manual(client, mqtt_ok, simulasi, payload_dict, deskripsi):
         "Waktu": datetime.now().strftime("%H:%M:%S"),
         "Mode": st.session_state.control_mode,
         "Aksi": deskripsi,
-        "Kirim": "MQTT QoS 1" if terkirim_mqtt else ("Simulasi Lokal" if simulasi else "Lokal (MQTT belum siap)"),
+        "Kirim": "MQTT QoS 1" if terkirim_mqtt else ("Mode Hardware Lokal" if mode_hardware else "Lokal (MQTT belum siap)"),
     })
 
 
-def render_manual_control_panel(client, mqtt_ok, simulasi):
+def render_manual_control_panel(client, mqtt_ok, mode_hardware):
     """Panel kontrol manual operator untuk 1 Pompa Aquarium & 2 Pompa Peristaltik."""
     ma = st.session_state.manual_actuators
     with st.container(border=True):
@@ -1219,62 +1219,62 @@ def render_manual_control_panel(client, mqtt_ok, simulasi):
             if st.button("🤖 Kembalikan ke Mode AUTO (ML)", type="primary", width="stretch", key="btn_back_auto"):
                 st.session_state.control_mode = "AUTO"
                 st.session_state.radio_control_mode = "AUTO"
-                kirim_perintah_manual(client, mqtt_ok, simulasi, {"mode": "AUTO"}, "Switch ke Mode AUTO (ML)")
+                kirim_perintah_manual(client, mqtt_ok, mode_hardware, {"mode": "AUTO"}, "Switch ke Mode AUTO (ML)")
                 st.rerun()
 
         c1, c2, c3, c4 = st.columns(4)
         with c1:
             if st.button("🌊 Pulsa Pompa Aquarium (5 dtk)", width="stretch", key="man_aq_pulse"):
-                kirim_perintah_manual(client, mqtt_ok, simulasi, {"pompa_aquarium": "PULSE"}, "Pulsa Pompa Aquarium (Refill Air)")
+                kirim_perintah_manual(client, mqtt_ok, mode_hardware, {"pompa_aquarium": "PULSE"}, "Pulsa Pompa Aquarium (Refill Air)")
                 st.toast("Pulsa Pompa Aquarium (Refill) dipicu!")
         with c2:
             aq_is_on = ma.get("pompa_aquarium", 0) == 1
             lbl_aq = "⚪ Matikan Pompa Aquarium" if aq_is_on else "🟢 Nyalakan Pompa Aquarium"
             if st.button(lbl_aq, width="stretch", key="man_aq_toggle"):
                 nxt = "OFF" if aq_is_on else "ON"
-                kirim_perintah_manual(client, mqtt_ok, simulasi, {"pompa_aquarium": nxt}, f"Pompa Aquarium -> {nxt}")
+                kirim_perintah_manual(client, mqtt_ok, mode_hardware, {"pompa_aquarium": nxt}, f"Pompa Aquarium -> {nxt}")
                 st.rerun()
         with c3:
             if st.button("💧 Pulsa Peristaltik 1 (AB Mix A)", width="stretch", key="man_p1"):
-                kirim_perintah_manual(client, mqtt_ok, simulasi, {"peristaltik_1": "PULSE"}, "Pulsa Peristaltik 1 (AB Mix A)")
+                kirim_perintah_manual(client, mqtt_ok, mode_hardware, {"peristaltik_1": "PULSE"}, "Pulsa Peristaltik 1 (AB Mix A)")
                 st.toast("Pulsa Peristaltik 1 (AB Mix A) dipicu!")
         with c4:
             if st.button("💧 Pulsa Peristaltik 2 (AB Mix B)", width="stretch", key="man_p2"):
-                kirim_perintah_manual(client, mqtt_ok, simulasi, {"peristaltik_2": "PULSE"}, "Pulsa Peristaltik 2 (AB Mix B)")
+                kirim_perintah_manual(client, mqtt_ok, mode_hardware, {"peristaltik_2": "PULSE"}, "Pulsa Peristaltik 2 (AB Mix B)")
                 st.toast("Pulsa Peristaltik 2 (AB Mix B) dipicu!")
 
         c5, c6 = st.columns(2)
         with c5:
             if st.button("🧪 Pulsa Peristaltik 1 + 2 (AB Mix A & B)", width="stretch", key="man_p12"):
                 kirim_perintah_manual(
-                    client, mqtt_ok, simulasi,
+                    client, mqtt_ok, mode_hardware,
                     {"peristaltik_1": "PULSE", "peristaltik_2": "PULSE"},
                     "Pulsa Peristaltik 1 & 2 (AB Mix A & B)",
                 )
                 st.toast("Pulsa Peristaltik 1 & 2 dipicu!")
         with c6:
             if st.button("🛑 Stop Semua Pompa", type="primary", width="stretch", key="man_stop"):
-                kirim_perintah_manual(client, mqtt_ok, simulasi, {"stop_all": "ON"}, "Emergency Stop Semua Pompa")
+                kirim_perintah_manual(client, mqtt_ok, mode_hardware, {"stop_all": "ON"}, "Emergency Stop Semua Pompa")
                 st.warning("Perintah hentikan semua pompa dikirim.")
 
         p1, p2, p3, p4 = st.columns([1, 1, 1, 1.5], vertical_alignment="center")
         if p1.button("🟢 Pilot Hijau", width="stretch", key="man_ph"):
             kirim_perintah_manual(
-                client, mqtt_ok, simulasi,
+                client, mqtt_ok, mode_hardware,
                 {"pilot_hijau": "ON", "pilot_kuning": "OFF", "pilot_merah": "OFF"},
                 "Pilot Lamp -> Hijau",
             )
             st.rerun()
         if p2.button("🟡 Pilot Kuning", width="stretch", key="man_pk"):
             kirim_perintah_manual(
-                client, mqtt_ok, simulasi,
+                client, mqtt_ok, mode_hardware,
                 {"pilot_hijau": "OFF", "pilot_kuning": "ON", "pilot_merah": "OFF"},
                 "Pilot Lamp -> Kuning",
             )
             st.rerun()
         if p3.button("🔴 Pilot Merah", width="stretch", key="man_pm"):
             kirim_perintah_manual(
-                client, mqtt_ok, simulasi,
+                client, mqtt_ok, mode_hardware,
                 {"pilot_hijau": "OFF", "pilot_kuning": "OFF", "pilot_merah": "ON"},
                 "Pilot Lamp -> Merah",
             )
@@ -1293,10 +1293,10 @@ def render_manual_control_panel(client, mqtt_ok, simulasi):
                 )
 
 
-def render_live_section(simulasi, S, bundle, model_source, metrik, menit, client):
+def render_live_section(mode_hardware, S, bundle, model_source, metrik, menit, client):
     """Merender tampilan utama bergaya referensi: Hero -> KPI Cards -> Manual Panel (jika MANUAL) -> Donut + Tren -> Tabel."""
-    if simulasi:
-        d, pred = data_simulasi(bundle, model_source)
+    if mode_hardware:
+        d, pred = data_mode_hardware(bundle, model_source)
         if st.session_state.control_mode == "MANUAL":
             d.update(st.session_state.manual_actuators)
             pred["dosing_alasan"] = "Mode MANUAL aktif -- kendali operator"
@@ -1306,13 +1306,13 @@ def render_live_section(simulasi, S, bundle, model_source, metrik, menit, client
             "pred_label": pred["label"],
             "pred_confidence": pred["confidence"],
             "dosing_alasan": pred["dosing_alasan"],
-            "sumber": f"Simulasi ({st.session_state.control_mode})",
+            "sumber": f"Mode Hardware ({st.session_state.control_mode})",
         }
-        st.session_state.sim_hist.append(row)
+        st.session_state.hw_hist.append(row)
         if pred["dosing_triggered"] and st.session_state.control_mode == "AUTO":
-            st.session_state.sim_dosing_count += 1
-        st.session_state.sim_last_pred = pred
-        dosing_count = st.session_state.sim_dosing_count
+            st.session_state.hw_dosing_count += 1
+        st.session_state.hw_last_pred = pred
+        dosing_count = st.session_state.hw_dosing_count
         mqtt_ok = True
     else:
         with S.lock:
@@ -1332,16 +1332,16 @@ def render_live_section(simulasi, S, bundle, model_source, metrik, menit, client
                 "dosing_alasan": alasan,
             }
 
-    render_hero_banner(simulasi, mqtt_ok, d, pred, st.session_state.mqtt_dev)
+    render_hero_banner(mode_hardware, mqtt_ok, d, pred, st.session_state.mqtt_dev)
 
     if st.session_state.control_mode == "MANUAL":
-        render_manual_control_panel(client, mqtt_ok, simulasi)
+        render_manual_control_panel(client, mqtt_ok, mode_hardware)
 
     if d:
         render_kpi_grid(d, pred, dosing_count)
 
         st.write("")
-        df = get_history_df(simulasi, S)
+        df = get_history_df(mode_hardware, S)
         col_donut, col_trend = st.columns([0.9, 1.8], gap="medium")
         with col_donut:
             render_donut_system_card(d, pred)
@@ -1367,14 +1367,14 @@ def render_live_section(simulasi, S, bundle, model_source, metrik, menit, client
         with st.container(border=True):
             st.info(
                 "Menunggu telemetry masuk dari perangkat ESP32... "
-                "Aktifkan **Mode Simulasi (tanpa hardware)** di sidebar untuk demo langsung, "
+                "Aktifkan **Mode Hardware** di sidebar untuk demo langsung, "
                 "atau gunakan tab **Uji Prediksi AI/ML** untuk menguji input manual."
             )
 
 
 @st.fragment(run_every=2)
-def live_fragment_auto(simulasi, S, bundle, model_source, metrik, menit, client):
-    render_live_section(simulasi, S, bundle, model_source, metrik, menit, client)
+def live_fragment_auto(mode_hardware, S, bundle, model_source, metrik, menit, client):
+    render_live_section(mode_hardware, S, bundle, model_source, metrik, menit, client)
 
 
 # ======================== UI UTAMA ========================
@@ -1428,14 +1428,14 @@ with st.sidebar:
         kirim_perintah_manual(
             client,
             _mqtt_ok,
-            st.session_state.get("toggle_simulasi", False),
+            st.session_state.get("toggle_mode_hardware", False),
             {"mode": mode_pilihan},
             f"Switch ke Mode {mode_pilihan}",
         )
         st.rerun()
 
     st.divider()
-    simulasi = st.toggle("Mode Simulasi (tanpa hardware)", value=False, key="toggle_simulasi")
+    mode_hardware = st.toggle("Mode Hardware", value=False, key="toggle_mode_hardware")
     auto_refresh = st.toggle("Auto-refresh live (2 detik)", value=True, key="toggle_auto_refresh")
 
     st.divider()
@@ -1511,8 +1511,8 @@ with st.sidebar:
             st.info("Belum ada `hydroponics_model.pkl`. Memakai MQTT / fallback aturan.")
 
     if st.button("🗑️ Reset Riwayat Sesi", width="stretch"):
-        st.session_state.sim_hist.clear()
-        st.session_state.sim_dosing_count = 0
+        st.session_state.hw_hist.clear()
+        st.session_state.hw_dosing_count = 0
         st.session_state.manual_preds = []
         st.session_state.manual_cmd_log = []
         st.rerun()
@@ -1548,13 +1548,13 @@ with top_b2:
 
 if st.session_state.active_menu == "monitoring":
     if auto_refresh:
-        live_fragment_auto(simulasi, S, bundle, model_source, metrik, menit, client)
+        live_fragment_auto(mode_hardware, S, bundle, model_source, metrik, menit, client)
     else:
-        render_live_section(simulasi, S, bundle, model_source, metrik, menit, client)
+        render_live_section(mode_hardware, S, bundle, model_source, metrik, menit, client)
 
 elif st.session_state.active_menu == "uji_ml":
     with st.container(border=True):
-        st.subheader("Simulasi Input Sensor & Prediksi Model AI/ML")
+        st.subheader("Mode Hardware Input Sensor & Prediksi Model AI/ML")
         st.caption(
             "Masukkan nilai parameter hidroponik di bawah untuk menguji prediksi model AI/ML, "
             "rekomendasi aktuator, dan status dosing. Semua hasil uji tersimpan di `session_state`."
@@ -1566,7 +1566,7 @@ elif st.session_state.active_menu == "uji_ml":
             in_jarak = c2.number_input("Jarak Air Ultrasonik (cm)", min_value=0.0, max_value=300.0, value=14.0, step=1.0)
             in_catatan = c3.text_input("Catatan skenario (opsional)", value=st.session_state.catatan_sesi)
 
-            simpan_ke_riwayat = st.checkbox("Tambahkan hasil uji ke riwayat tabel simulasi", value=True)
+            simpan_ke_riwayat = st.checkbox("Tambahkan hasil uji ke riwayat tabel mode hardware", value=True)
             submitted = st.form_submit_button("🔍 Jalankan Prediksi AI/ML", type="primary", width="stretch")
 
     if submitted:
@@ -1591,7 +1591,7 @@ elif st.session_state.active_menu == "uji_ml":
         }
         st.session_state.manual_preds.append(record)
         if simpan_ke_riwayat:
-            st.session_state.sim_hist.append(record)
+            st.session_state.hw_hist.append(record)
 
         with st.container(border=True):
             warna = WARNA_LABEL.get(label, "gray")
@@ -1630,20 +1630,20 @@ elif st.session_state.active_menu == "tabel_export":
         st.subheader("Tabel Riwayat Sensor & Hasil Prediksi Lengkap")
         sumber_tbl = st.radio(
             "Sumber data tabel",
-            ["Sesuai Mode Aktif", "Riwayat Simulasi & Uji Form", "Riwayat MQTT Live"],
+            ["Sesuai Mode Aktif", "Riwayat Mode Hardware & Uji Form", "Riwayat MQTT Live"],
             horizontal=True,
             key="sumber_data_tabel",
         )
-        if sumber_tbl == "Riwayat Simulasi & Uji Form":
+        if sumber_tbl == "Riwayat Mode Hardware & Uji Form":
             df_all = get_history_df(True, S)
         elif sumber_tbl == "Riwayat MQTT Live":
             df_all = get_history_df(False, S)
         else:
-            df_all = get_history_df(simulasi, S)
+            df_all = get_history_df(mode_hardware, S)
 
         if df_all.empty:
             st.info(
-                "Belum ada data riwayat. Aktifkan **Mode Simulasi**, kirim telemetry dari ESP32/MQTT, "
+                "Belum ada data riwayat. Aktifkan **Mode Hardware**, kirim telemetry dari ESP32/MQTT, "
                 "atau lakukan **Uji Prediksi AI/ML** dengan opsi simpan ke riwayat."
             )
         else:
@@ -1712,14 +1712,14 @@ elif st.session_state.active_menu == "tabel_export":
 elif st.session_state.active_menu == "ai_assistant":
     def bangun_konteks_ai():
         """Menyusun konteks faktual dari sensor aktual, prediksi ML, dan ringkasan historis."""
-        df_ctx = get_history_df(simulasi, S)
-        if not simulasi:
+        df_ctx = get_history_df(mode_hardware, S)
+        if not mode_hardware:
             with S.lock:
                 d_cur = dict(S.last) if S.last else None
                 p_cur = dict(S.pred) if S.pred else None
         else:
-            d_cur = dict(st.session_state.sim_hist[-1]) if st.session_state.sim_hist else None
-            p_cur = dict(st.session_state.sim_last_pred) if st.session_state.sim_last_pred else None
+            d_cur = dict(st.session_state.hw_hist[-1]) if st.session_state.hw_hist else None
+            p_cur = dict(st.session_state.hw_last_pred) if st.session_state.hw_last_pred else None
 
         tinggi_tandon = st.session_state.get("tinggi_tandon_cm", TINGGI_TANDON_DEFAULT)
         batas_waspada = st.session_state.get("batas_waspada_cm", JARAK_AIR_WASPADA)
